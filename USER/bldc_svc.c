@@ -486,7 +486,16 @@ static volatile uint32_t s_sine_tick_cnt;
  * 维持转动就不需要那么大 —— 立刻降到 SPEED_IQ_RUN（见 start_tick）。
  * 这就是"起步有力、加速平顺"的来源，而不是一直用 6000mA 猛推。 */
 #define SPEED_IQ_STARTUP     6000.0f    /* 起步电流（突破静摩擦）*/
-#define SPEED_IQ_RUN         2600.0f    /* 转起来之后的保持电流（≈5000rpm 稳态）*/
+/* ---- 转起来之后的保持电流 ----
+ *
+ * ⚠️ 不能写死一个值。原来固定 2600mA，对 5000rpm 刚好，
+ *    但 500rpm 只要 1450mA —— 给 2600 就是 1.8 倍，
+ *    转子被推过头 → 转速环刹车 → 掉下去 → 再冲，低速启动明显发顿。
+ *
+ *    改成按目标转速算：稳态需求 ≈ 前馈公式 FF_OFFSET + FF_SLOPE × rpm，
+ *    再夹在下面的上下限之间。 */
+#define SPEED_IQ_RUN_MIN     1200.0f    /* 保持电流下限（小目标时也要够转）*/
+#define SPEED_IQ_RUN_MAX     4200.0f    /* 保持电流上限（大目标时别太猛）*/
 #define SPEED_IQ_ACCEL       4200.0f    /* 加速期的电流下限（保证有加速余量）*/
 #define SPEED_IQ_START_MIN   2400.0f    /* 预励磁：先把转子吸到磁场方向上 */
 #define SPEED_IQ_RAMP_MA_MS  18.0f      /* 上升速率：200ms 走完 2400→6000 */
@@ -2695,21 +2704,53 @@ void bldc_hall_tick_10k(void)
     {
         float w_inst = (s_sector_width_deg[s_prev_hall_step] * 1.0e6f) / (float)dt;
 
-        /* 合理性：7680rpm 空载上限约 322000°/s，留余量到 400000 */
-        if ((w_inst > 1.0f) && (w_inst < 400000.0f) && (w_inst > 50000.0f))
+        /* ⚠️ 触发门槛必须够高，否则低速会被"单次间隔误差"骗进去。
+         *
+         * 实测踩到的 bug：
+         *   500rpm 时正常 ω = 21000°/s，但门槛原来设 50000，
+         *   只要有一个霍尔间隔测错（噪声、或者轮询漏拍），
+         *   w_inst 就会冲过 50000 触发扇区法。
+         *   而扇区法一旦建立，整圈法就被 sector_active 挡住不再更新 ——
+         *   于是 ω 卡在错误的大值（实测 54109°/s，是正常值的 2.6 倍），
+         *   插值角度超前 2.6 倍，id 冲到 ±2684mA，转矩全废，
+         *   转速卡在 426rpm 上不去。
+         *
+         * 修法两条：
+         *   1. 门槛提到 100000°/s（≈2380rpm）—— 5000rpm 的 210000 仍然覆盖
+         *   2. 新值必须和当前 ω 相差不超过 ±50%，否则当成噪声丢弃
+         *      （真正的转速变化不会在一两个扇区内翻倍） */
+        if ((w_inst > 100000.0f) && (w_inst < 400000.0f))
         {
-            if (s_omega_sector_valid)
+            bool plaus = true;
+
+            if (s_omega_valid && (s_omega_meas > 1.0f))
             {
-                /* 轻度低通：单扇区时间有 ±0.5% 抖动，滤一下但不引入明显滞后 */
-                s_omega_meas = (s_omega_meas * 0.6f) + (w_inst * 0.4f);
-            }
-            else
-            {
-                s_omega_meas        = w_inst;
-                s_omega_sector_valid = true;
+                float diff = (w_inst > s_omega_meas)
+                           ? (w_inst - s_omega_meas)
+                           : (s_omega_meas - w_inst);
+
+                if (diff > (s_omega_meas * 0.5f))
+                {
+                    plaus = false;      /* 跳变太大：噪声，丢弃 */
+                }
             }
 
-            s_omega_valid = true;
+            if (plaus)
+            {
+                if (s_omega_sector_valid)
+                {
+                    /* 轻度低通：单扇区时间有 ±0.5% 抖动，滤一下但不引入明显滞后 */
+                    s_omega_meas = (s_omega_meas * 0.6f) + (w_inst * 0.4f);
+                }
+                else
+                {
+                    s_omega_meas         = w_inst;
+                    s_omega_sector_valid = true;
+                }
+
+                s_omega_valid = true;
+            }
+            /* plaus == false：这一拍的 w_inst 是噪声，直接丢弃，ω 保持不变 */
         }
     }
 
@@ -3650,9 +3691,31 @@ static void bldc_start_tick(void)
      *
      *   6 个边沿 = 转子完整转过一个电周期，是真的在连续旋转了，
      *   这时候降电流才不会把它推回静止。 */
-    if ((edges >= 6U) && (s_start_iq_tgt > SPEED_IQ_RUN))
+    /* ⚠️ 除了"6 个边沿"，还要有**时间兜底**。
+     *
+     *   500rpm 时转一圈要 171ms，攒够 6 个边沿要 17ms —— 这段时间
+     *   6000mA 一直在推，对 500rpm（需求才 1600mA）就是 4 倍，
+     *   实测峰值冲到 765rpm（超调 53%）。
+     *
+     *   但兜底时间不能太早：开环磁场要 400ms 才加速到 25200°/s，
+     *   在那之前转子还没被带起来，一降电流就卸力，启动直接失败
+     *   （试过 120ms，结果大部分档位都起不来）。取 500ms。 */
+    if ((edges >= 6U) && (s_start_iq_tgt > SPEED_IQ_RUN_MIN))
     {
-        s_start_iq_tgt = SPEED_IQ_RUN;
+        /* 按目标转速估"维持这个转速大概要多少电流"，用前馈公式。
+         * 这样 500rpm 目标就给它 1450mA 左右，而不是一刀切 2600。 */
+        float rpm_goal = (s_speed_rpm_tgt > 100.0f) ? s_speed_rpm_tgt : 1000.0f;
+        float run_iq   = SPEED_FF_OFFSET_MA + (rpm_goal * SPEED_FF_MA_PER_RPM);
+
+        /* 低速时前馈公式偏低（摩擦占比大），给个下限；
+         * 高速时前馈可能偏大，给个上限。 */
+        if (run_iq < SPEED_IQ_RUN_MIN) { run_iq = SPEED_IQ_RUN_MIN; }
+        if (run_iq > SPEED_IQ_RUN_MAX) { run_iq = SPEED_IQ_RUN_MAX; }
+
+        if (s_start_iq_tgt > run_iq)
+        {
+            s_start_iq_tgt = run_iq;
+        }
     }
 
     /* ---- 提前切换：转子跟上磁场就不用再等了 ----
