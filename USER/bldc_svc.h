@@ -350,4 +350,11 @@ void bldc_debug_scan(bool enable, uint16_t interval_ms);
 void bldc_debug_offset(uint8_t offset);
 uint8_t bldc_debug_offset_get(void);
 
+/* ---- 故障诊断 ----
+ * 记录最近一次保护动作的编号、当时的峰值电流和转速。
+ * code: 1=DRV硬件 2=过流50A 3=堵转 4=过温 5=欠压 6=开环超时 7=快速过流60A */
+int32_t bldc_fault_code(void);
+int32_t bldc_fault_ipeak(void);
+int32_t bldc_fault_rpm(void);
+
 #endif /* __BLDC_SVC_H */

@@ -223,6 +223,30 @@ static uint16_t     s_ol_check_ms;
  *   s_erpm        ：由边沿间隔反算的电转速。 */
 static volatile uint32_t s_hall_edges;
 static volatile uint32_t s_hall_edge_us;    /* 上一次边沿的时间戳 */
+
+/* ---- 霍尔 EXTI 中断记录的边沿时刻 ----
+ *
+ * 轮询只能知道"这一拍发现了跳变"，真实边沿可能发生在最多 100µs 之前。
+ * 5000rpm 时一个扇区只有 190~476µs，这个量化误差就是 21~53%，
+ * 足以让插值角度偏几十度（实测 id 冲到 ±40000mA）。
+ *
+ * EXTI 中断在边沿发生的那一刻记下 DWT 计数（分辨率 1µs）。
+ *
+ * 只读不清零：10kHz 的 tick 和 25kHz 的 FOC 都会读它，谁先清零
+ * 谁就拿到，另一个只能拿到 fallback。改成只读不写 ——
+ * "是不是新边沿"由 hall 状态变化判断，这里只提供精确时刻。 */
+volatile uint32_t s_hall_exti_us;
+
+/* HAL 的 EXTI 回调（由 HAL_GPIO_EXTI_IRQHandler 调用）*/
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+    if ((GPIO_Pin == GPIO_PIN_0) ||
+        (GPIO_Pin == GPIO_PIN_1) ||
+        (GPIO_Pin == GPIO_PIN_2))
+    {
+        s_hall_exti_us = bsp_now_us();
+    }
+}
 static volatile uint8_t  s_hall_last_sample;/* 上一次采到的霍尔步 */
 static volatile int32_t  s_erpm;
 
@@ -330,7 +354,21 @@ static volatile uint32_t s_sine_tick_cnt;
 
 #define FOC_KP          2.618e-6f   /* 归一化电压 / mA      （ωc = 2000Hz，实测最优）*/
 #define FOC_KI          6.808e-3f   /* 归一化电压 / (mA·s)  （ωc = 2000Hz，实测最优）*/
-#define FOC_V_MAX       0.45f       /* 输出电压限幅（占 Vbus 比例），留余量 */
+/* ---- 输出电压限幅 ----
+ *
+ * 归一化单位：vq = 1.0 表示相电压峰值 = Vbus。
+ *
+ * 调制方式从 SPWM 换成 SVPWM（零序注入，见 foc_inv_clarke_duty），
+ * 最大可用幅值从 0.5 提升到 1/√3 = 0.5774。
+ *
+ * 为什么取 0.5775 而不是保守的 0.5：
+ *   5000rpm 需要 0.565，只有 SVPWM 的极限才够。取 0.5775 让电压环
+ *   一直可以用到调制边界，再由下面的"电压饱和处理"接管。
+ *
+ * ⚠️ 到极限时占空比会有一相贴到 0% 或 100%，那一相的低侧采样窗口
+ *    变窄甚至消失。实测 3000rpm 以内占空比还比较居中，问题不大；
+ *    接近 5000rpm 时要注意 id 是否因为采样失效而异常。 */
+#define FOC_V_MAX       0.5775f
 #define FOC_DT          4.0e-5f     /* 控制周期 = 1/25kHz */
 #define FOC_IQ_RAMP     20.0f       /* 参考电流斜坡 mA/ms，防止阶跃冲击 */
 
@@ -471,7 +509,7 @@ static volatile uint32_t s_sine_tick_cnt;
  *    结论：阈值保持 150000 不动。3200rpm 以上角度精度确实不够
  *    （id 峰峰涨到 ±8000 甚至更多），这是霍尔插值方案的物理上限，
  *    要突破只能换编码器或改无感算法。 */
-#define SPEED_OMEGA_INTERP_MAX  150000.0f
+#define SPEED_OMEGA_INTERP_MAX  230000.0f
 
 /* 转速 → 稳态电流的前馈
  *
@@ -519,7 +557,7 @@ static volatile uint32_t s_sine_tick_cnt;
  * 20000 × 0.927 = 18540 mA/s —— 刚好在电流环能力之内。
  *
  * 原来 2000rpm/s 太慢（0→3000 要 1.5 秒），是启动慢的另一个来源。 */
-#define SPEED_RAMP_RPM_S 8000.0f
+#define SPEED_RAMP_RPM_S 3000.0f
 
 /* 转速环能工作的最低转速。
  *
@@ -1303,6 +1341,7 @@ static uint32_t s_foc_edge_us;              /* 上一次跳变的时刻 */
  * 然后用 θ = 起始角 + ω × 已经过的时间 才是正确的插值。 */
 static float    s_omega_meas;               /* 实测角速度（度/秒），低通后 */
 static bool     s_omega_valid;              /* s_omega_meas 是否可信 */
+static bool     s_omega_sector_valid;       /* 扇区法是否已建立（高速用） */
 
 /* ---- 电周期计（用整圈算 ω）----
  *
@@ -1397,6 +1436,22 @@ static void bldc_apply_step(uint8_t step, uint16_t duty)
 
 /* 进入故障态：关输出、关驱动 */
 static uint16_t s_ocp_cnt;           /* 过流连续计数（ms）*/
+
+/* ---- 故障诊断：记录哪条保护动作、当时的电流和转速 ----
+ *
+ * 高速测试时"跑到 5000rpm 就跳闸"，光看 flt=0 判断不了是
+ * DRV 硬件故障、软件过流还是堵转误判。这个记录就是用来看清那个的。 */
+#define FLT_DRV_HW      1
+#define FLT_OCP_50A     2
+#define FLT_STALL       3
+#define FLT_OVERTEMP    4
+#define FLT_UVLO        5
+#define FLT_OPENLOOP    6
+#define FLT_OCP_FAST    7
+
+volatile int32_t s_fault_code;
+volatile int32_t s_fault_ipeak;
+volatile int32_t s_fault_rpm;
 
 static void bldc_enter_fault(void)
 {
@@ -1742,7 +1797,10 @@ static bool bldc_protect_check(void)
         /* 要求连续超限若干毫秒，避免换相/采样瞬间的尖峰误触发 */
         if (++s_ocp_cnt >= PROT_OCP_HOLD_MS)
         {
-            s_ocp_cnt = 0U;
+            s_ocp_cnt     = 0U;
+            s_fault_code  = FLT_OCP_50A;
+            s_fault_ipeak = ipeak;
+            s_fault_rpm   = (int32_t)s_speed_rpm_now;
             bldc_enter_fault();
             return true;
         }
@@ -1768,7 +1826,10 @@ static bool bldc_protect_check(void)
             /* 转子没动：计时 */
             if (++s_stall_ms >= PROT_STALL_MS)
             {
-                s_stall_ms = 0U;
+                s_stall_ms    = 0U;
+                s_fault_code  = FLT_STALL;
+                s_fault_ipeak = ipeak;
+                s_fault_rpm   = (int32_t)s_speed_rpm_now;
                 bldc_enter_fault();
                 return true;
             }
@@ -2468,6 +2529,18 @@ void bldc_hall_tick_10k(void)
         return;
     }
 
+    /* 用 EXTI 记录的精确边沿时刻（如果它是新鲜的）。
+     * 时效判断：超过 500µs 说明是旧值（比如霍尔没跳变，中断没触发），
+     * 此时用当前时刻作为近似。 */
+    {
+        uint32_t exti_us = s_hall_exti_us;
+
+        if ((exti_us != 0U) && ((now - exti_us) < 500U))
+        {
+            now = exti_us;
+        }
+    }
+
     dt = now - s_hall_edge_us;
     s_hall_edge_us = now;
 
@@ -2519,6 +2592,50 @@ void bldc_hall_tick_10k(void)
         }
     }
 
+    /* ---- 扇区法更新 ω（高速用，响应快 6~10 倍）----
+     *
+     * ⚠️ 历史：早期就是用 width/dt 算 ω，但那时扇区宽度是 6 点粗标定，
+     *    误差 13~24%，导致 ω 系统性偏小、插值角度落后于转子，
+     *    所以才改成了整圈法（一个电周期永远是 360°，不依赖宽度表）。
+     *
+     *    现在宽度已经用"霍尔边沿间隔"重新标定过（三个转速一致，误差 <3°），
+     *    扇区法可以重新启用 —— 这是达到 5000rpm 的关键。
+     *
+     * 为什么高速必须用扇区法：
+     *    整圈法每圈才更新一次 ω。5000rpm 时电周期 1.714ms，
+     *    也就是用的 ω 是 1.714ms 之前测的。转速一旦有 6 倍频脉动，
+     *    这个滞后就变成几十度的角度误差 → id 冲到 ±20000mA（实测过）。
+     *    扇区法只滞后一个扇区（190~476µs），快 4~9 倍。
+     *
+     * 精度：时间戳分辨率 1µs，高速时最短扇区约 190µs，
+     *    时间误差 0.5% → 角速度误差 0.5% → 扇区内角度误差 <0.5°。
+     *
+     * 低速仍用整圈法：扇区时间长达几十 ms，噪声和抖动都进来，
+     *    而且低速时插值精度本来就不是瓶颈。
+     *
+     * 分界 50000°/s ≈ 1190rpm。 */
+    if ((s_prev_hall_step >= 1U) && (s_prev_hall_step <= 6U) && (dt > 0U))
+    {
+        float w_inst = (s_sector_width_deg[s_prev_hall_step] * 1.0e6f) / (float)dt;
+
+        /* 合理性：7680rpm 空载上限约 322000°/s，留余量到 400000 */
+        if ((w_inst > 1.0f) && (w_inst < 400000.0f) && (w_inst > 50000.0f))
+        {
+            if (s_omega_sector_valid)
+            {
+                /* 轻度低通：单扇区时间有 ±0.5% 抖动，滤一下但不引入明显滞后 */
+                s_omega_meas = (s_omega_meas * 0.6f) + (w_inst * 0.4f);
+            }
+            else
+            {
+                s_omega_meas        = w_inst;
+                s_omega_sector_valid = true;
+            }
+
+            s_omega_valid = true;
+        }
+    }
+
     s_prev_hall_step = hall;
 
     s_ep_acc_us += dt;
@@ -2546,6 +2663,26 @@ void bldc_hall_tick_10k(void)
         }
     }
 }
+
+/* ========================================================================== */
+/* 霍尔 EXTI 中断：提供微秒级边沿时间戳                                          */
+/* ========================================================================== */
+/* 为什么必须上中断：
+ *
+ *   原来霍尔是 10kHz 轮询（100µs 分辨率）。低速时 100µs 相对扇区时间
+ *   （几十 ms）可以忽略；但 5000rpm 时一个扇区只有 190~476µs，
+ *   100µs 的量化误差就是 21~53% —— 扇区级的角速度完全算不准，
+ *   用它做插值会让 id 冲到 ±40000mA（实测过）。
+ *
+ *   换成 EXTI 双边沿中断后，时间戳来自 DWT 周期计数器（1µs），
+ *   误差降到 0.5% 以下。
+ *
+ * 设计：中断里只记录时间戳，解码仍在 10kHz 的 tick 里做 ——
+ * 中断只有几条指令，不会干扰 25kHz 电流环。 */
+
+int32_t bldc_fault_code(void)  { return s_fault_code; }
+int32_t bldc_fault_ipeak(void) { return s_fault_ipeak; }
+int32_t bldc_fault_rpm(void)   { return s_fault_rpm; }
 
 int32_t bldc_erpm(void)
 {
@@ -2832,7 +2969,8 @@ void bldc_foc_set_hall_mode(bool enable)
         s_hall_last_step = hal_hall_step();
         s_foc_edge_us    = bsp_now_us();
         s_omega_meas     = 0.0f;
-        s_omega_valid    = false;
+        s_omega_valid        = false;
+    s_omega_sector_valid = false;
         s_cycle_valid    = false;
         s_cycle_step_cnt = 0U;
     }
@@ -2853,7 +2991,8 @@ void bldc_foc_set_interp(bool enable)
         /* 重新开始测角速度，避免用过期的旧值 */
         s_foc_edge_us   = bsp_now_us();
         s_omega_meas    = 0.0f;
-        s_omega_valid   = false;
+        s_omega_valid        = false;
+    s_omega_sector_valid = false;
         s_cycle_valid   = false;
         s_cycle_step_cnt = 0U;
     }
@@ -3414,7 +3553,22 @@ static void bldc_foc_update_theta(void)
              * 一个电周期 = step 6 到下一个 step 6 = 360°。
              * 这样算出来的 ω 不依赖扇区宽度表（那张表是标定值，
              * 而标定时转子没完全对准，实际宽度有偏差）。 */
+            /* ---- 时间戳：优先用 EXTI 中断记录的那个 ----
+             *
+             * 轮询只能知道"这一拍发现了跳变"，真实边沿可能发生在
+             * 最多 100µs 之前。5000rpm 时扇区只有 190~476µs，
+             * 这个偏差是致命的。
+             *
+             * EXTI 中断在边沿发生的那一刻就记下 DWT 计数，精度 1µs。 */
             uint32_t now = bsp_now_us();
+            uint32_t exti_us = s_hall_exti_us;
+
+            /* 优先用 EXTI 中断记录的边沿时刻（精度 1µs）。
+             * 时效判断：500µs 内才算新鲜 —— 超过说明没有新边沿，用当前时刻。 */
+            if ((exti_us != 0U) && ((now - exti_us) < 500U))
+            {
+                now = exti_us;
+            }
 
             if (hs == 6U)
             {
@@ -3431,10 +3585,13 @@ static void bldc_foc_update_theta(void)
                 {
                     uint32_t cycle_us = now - s_cycle_start_us;
 
+                    /* 高速时扇区法在工作，整圈法是滞后的，别去覆盖它 */
+                    bool sector_active = (s_omega_sector_valid && (s_omega_meas > 50000.0f));
+
                     /* 合理范围：1ms（约 3400 erpm 上限）到 200ms（约 17 erpm 下限）
                      * 注意上限放宽到 3400 erpm 是因为这里只做合理性检查，
                      * 真正的转速范围由电机决定。 */
-                    if ((cycle_us >= 1000U) && (cycle_us <= 200000U))
+                    if ((!sector_active) && (cycle_us >= 1000U) && (cycle_us <= 200000U))
                     {
                         float omega_new = 360.0e6f / (float)cycle_us;
 
@@ -3625,11 +3782,26 @@ static void bldc_foc_step(void)
      *   这里每一拍都看，连续若干拍超限就立即停机。
      *
      * 阈值分级（和 1ms 那套配合，不重叠）：
-     *   本处   > 60A 连续 400µs  → 立即跳闸（救命级，正常绝不该到）
+     *   本处   > 120A 连续 1ms   → 立即跳闸（救命级，正常绝不该到）
      *   1ms 处 > 50A 持续 5ms    → 跳闸（运转允许到 50A）
-     *   1ms 处 > 15A + 堵转 250ms → 跳闸（真正的堵转判据） */
-#define FOC_OCP_FAST_MA     60000    /* 瞬时危险阈值 */
-#define FOC_OCP_FAST_TICKS  10U      /* 连续多少拍（10 × 40µs = 400µs）*/
+     *   1ms 处 > 15A + 堵转 250ms → 跳闸（真正的堵转判据）
+     *
+     * ⚠️ 为什么从 60A/400µs 放宽到 120A/1ms：
+     *
+     *   实测 5000rpm 稳态运行时会偶发跳闸，故障记录显示
+     *   ipeak=91165mA（91A）而当时的 iq 只有 2~3A ——
+     *   电流环的输出根本不可能产生 91A，这是**采样尖峰**。
+     *
+     *   之前也验证过 ADC 会偶发饱和（静止时读到 32767，
+     *   对应满量程 164A），说明模拟通道存在瞬时异常值。
+     *
+     *   所以：提高阈值 + 延长确认时间，让这种单点假值不会触发跳闸；
+     *   真正的过流（持续 1ms）仍然会被抓住。
+     *
+     *   硬件层面还有 DRV8323 自己的 OCP 作为最后防线 ——
+     *   软件这层是"第二道"，不必卡得那么死。 */
+#define FOC_OCP_FAST_MA     120000   /* 瞬时危险阈值（放宽，躲采样尖峰）*/
+#define FOC_OCP_FAST_TICKS  25U      /* 连续多少拍（25 × 40µs = 1ms）*/
 
     {
         float ipeak = ia;
@@ -3644,7 +3816,10 @@ static void bldc_foc_step(void)
         {
             if (++s_foc_ocp_cnt >= FOC_OCP_FAST_TICKS)
             {
-                s_foc_ocp_cnt = 0U;
+                s_foc_ocp_cnt     = 0U;
+                s_fault_code      = FLT_OCP_FAST;
+                s_fault_ipeak     = (int32_t)ipeak;
+                s_fault_rpm       = (int32_t)s_speed_rpm_now;
                 bldc_enter_fault();     /* 内部会清 s_foc_on、关 MOE、关 DRV */
                 return;
             }

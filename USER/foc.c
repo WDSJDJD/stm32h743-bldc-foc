@@ -118,6 +118,44 @@ void foc_inv_clarke_duty(float valpha, float vbeta,
     float vb = (-0.5f * valpha) + (0.8660254f * vbeta);
     float vc = (-0.5f * valpha) - (0.8660254f * vbeta);
 
+    /* ---- 零序注入（等价于 SVPWM）----
+     *
+     * 三相正弦叠加一个公共的直流偏置，这个偏置在星形接法里
+     * 不产生任何相电压差，所以不改变电机看到的电压矢量。
+     *
+     * 偏置取 -(vmax+vmin)/2 就是"中点钳位"，效果与标准 SVPWM 完全等价：
+     * 把三相正弦包络整体往上/下搬，让最高的一相贴到 1、最低的贴到 0，
+     * 于是同样的母线电压能输出更大的基波幅值。
+     *
+     * 利用率提升 2/√3 = 1.1547 倍（15.5%）：
+     *   纯 SPWM  最大相电压峰值 = Vbus/2      = 0.500·Vbus
+     *   SVPWM    最大相电压峰值 = Vbus/√3     = 0.577·Vbus
+     *
+     * ⚠️ 这个改动是达 5000rpm 的必要条件。
+     *
+     *   5000rpm 需要相电压峰值 12.76V，归一化到 22.6V 母线 = 0.565。
+     *   SPWM 上限只到 0.500（4430rpm），差一截；SVPWM 上限 0.577（5118rpm）
+     *   刚好够。没有这一步，5000rpm 无论怎么调都上不去。
+     *
+     * 原来的纯正弦版本留在这里做对比：
+     *   母线利用率低 15.5%，在低速时看不出差别，高速时就是能不能到顶的区别。 */
+    {
+        float vmax = va;
+        float vmin = va;
+        float off;
+
+        if (vb > vmax) { vmax = vb; }
+        if (vc > vmax) { vmax = vc; }
+        if (vb < vmin) { vmin = vb; }
+        if (vc < vmin) { vmin = vc; }
+
+        off = -0.5f * (vmax + vmin);
+
+        va += off;
+        vb += off;
+        vc += off;
+    }
+
     if (da != 0) { *da = 0.5f + va; }
     if (db != 0) { *db = 0.5f + vb; }
     if (dc != 0) { *dc = 0.5f + vc; }

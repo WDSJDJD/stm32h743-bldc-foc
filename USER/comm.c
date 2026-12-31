@@ -653,6 +653,19 @@ static void comm_handle_line(const char *cmd)
         return;
     }
 
+    /* ---- !FDIAG：故障诊断（哪条保护动作、当时的电流和转速）----
+     * code: 1=DRV硬件 2=过流50A 3=堵转 4=过温 5=欠压 6=开环超时 7=快速过流60A */
+    if (strcmp(cmd, "FDIAG") == 0)
+    {
+        (void)snprintf(s_tx, sizeof(s_tx),
+                       "#OK,FDIAG,code=%ld,ipeak=%ld,rpm=%ld\r\n",
+                       (long)bldc_fault_code(),
+                       (long)bldc_fault_ipeak(),
+                       (long)bldc_fault_rpm());
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
     /* ---- !FI：电流环内部状态（瞬时值）---- */
     if (strcmp(cmd, "FI") == 0)
     {

@@ -289,4 +289,29 @@ void USART6_IRQHandler(void)
 
 /* USER CODE BEGIN 1 */
 
+/* ---- 霍尔 EXTI 中断（PA0/PA1/PA2）----
+ *
+ * 为什么需要：
+ *   原来霍尔靠 10kHz 轮询（100µs 分辨率）。5000rpm 时一个扇区只有
+ *   190~476µs，量化误差 21~53%，足以让插值角度偏几十度。
+ *   改用 EXTI 后时间戳精度 = DWT 周期计数（1µs），误差降到 0.5%。
+ *
+ * 中断里只做一件事：记录精确时间戳 + 置标志。
+ * 真正的霍尔解码仍在 10kHz 的 bldc_hall_tick_10k 里做 ——
+ * 这样中断极短（几个周期），不会干扰 25kHz 电流环。 */
+void EXTI0_IRQHandler(void)
+{
+    HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_0);
+}
+
+void EXTI1_IRQHandler(void)
+{
+    HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_1);
+}
+
+void EXTI2_IRQHandler(void)
+{
+    HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_2);
+}
+
 /* USER CODE END 1 */
