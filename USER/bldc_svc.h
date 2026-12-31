@@ -151,6 +151,11 @@ bool  bldc_foc_omega_valid(void);
 /* 插值诊断（定位插值问题时用） */
 uint8_t bldc_foc_hall_step_now(void);       /* 当前霍尔状态 1~6 */
 float   bldc_foc_sector_start(void);        /* 该扇区起始角（度） */
+
+/* ---- 逐扇区角度微调（闭环自校正）---- */
+bool    bldc_angle_off_set(uint8_t step, int16_t deg10);
+int16_t bldc_angle_off_get(uint8_t step);
+void    bldc_angle_off_clear(void);
 float   bldc_foc_sector_width(void);        /* 该扇区宽度（度） */
 float   bldc_foc_sector_elapsed_ms(void);   /* 本扇区已经过的时间（ms） */
 

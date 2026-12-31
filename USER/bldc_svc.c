@@ -963,6 +963,25 @@ static const float s_sector_width_deg[7] =
     38.9f,      /* step 6 */
 };
 
+/* ---- 逐扇区角度微调（运行时可变，用于闭环自校正）----
+ *
+ * 为什么需要它：
+ *   上面三张表是用"边沿间隔"标定的，测的是**扇区宽度**（时间比），
+ *   非常可靠。但每个扇区**内部**的绝对角度位置还差一点 ——
+ *   表现为各扇区的 id 均值不同（±4.5°），转矩每转一圈跌一次（1 倍频嗡嗡）。
+ *
+ * 为什么不在表里直接写死：
+ *   因为这个残差和 id 的关系**不是 1:1** —— 电流环有 id 的 PI，
+ *   会主动把 id 往 0 拉，所以 atan(id/iq) 只是"PI 没拉干净的残差"。
+ *   按 δ 直接补偿会过补偿 3 倍（实测过，iq 起伏从 3.9% 涨到 19.4%）。
+ *
+ *   正确做法是闭环迭代：每次只补偿一小步（增益 0.3），
+ *   以 6 个扇区的 id 均值都趋近 0 为收敛目标，迭代 5~10 轮。
+ *   用 !AOF 在线改这个数组，收敛后把最终值抄进上面的表里固化。
+ *
+ * 单位：度，范围限 ±30（再大说明标定本身错了，不是残差）。 */
+static float s_angle_off[7];
+
 /* 霍尔闭环状态 */
 static volatile bool  s_foc_hall_mode;      /* true = 角度由霍尔给出 */
 
@@ -3040,6 +3059,50 @@ bool  bldc_foc_omega_valid(void) { return s_omega_valid; }
 /* 插值诊断：把内部中间量暴露出来，用于定位"插值一开就失控"的原因 */
 uint8_t bldc_foc_hall_step_now(void) { return s_hall_last_step; }
 float   bldc_foc_sector_start(void)  { return s_sector_start_deg[s_hall_last_step]; }
+
+/* ---- 逐扇区角度微调（闭环自校正用）----
+ *
+ * 设置某个扇区的角度偏移，单位 0.1 度（整数，避免上位机浮点传输）。
+ * 范围限 ±300（= ±30°）—— 再大说明宽度标定本身错了，不该用这个补。
+ * 返回 false 表示参数越界。 */
+bool bldc_angle_off_set(uint8_t step, int16_t deg10)
+{
+    if ((step < 1U) || (step > 6U))
+    {
+        return false;
+    }
+
+    if ((deg10 < -300) || (deg10 > 300))
+    {
+        return false;
+    }
+
+    s_angle_off[step] = (float)deg10 * 0.1f;
+
+    return true;
+}
+
+/* 读某个扇区的偏移，单位 0.1 度 */
+int16_t bldc_angle_off_get(uint8_t step)
+{
+    if ((step < 1U) || (step > 6U))
+    {
+        return 0;
+    }
+
+    return (int16_t)(s_angle_off[step] * 10.0f);
+}
+
+/* 把所有偏移清零（重新标定时用） */
+void bldc_angle_off_clear(void)
+{
+    uint8_t i;
+
+    for (i = 0U; i < 7U; i++)
+    {
+        s_angle_off[i] = 0.0f;
+    }
+}
 float   bldc_foc_sector_width(void)  { return s_sector_width_deg[s_hall_last_step]; }
 float   bldc_foc_sector_elapsed_ms(void)
 {
@@ -3201,7 +3264,7 @@ static void bldc_foc_update_theta(void)
                 if ((float)el_us > (sector_expected_us * 3.0f))
                 {
                     /* 超时：转子停了 / ω 估错 / 霍尔丢信号 → 不插值 */
-                    theta = s_hall_step_deg[hs];
+                    theta = s_hall_step_deg[hs] + s_angle_off[hs];
                 }
                 else
                 {
@@ -3215,20 +3278,21 @@ static void bldc_foc_update_theta(void)
                     if (advance > max_adv) { advance = max_adv; }
                     if (advance < 0.0f)    { advance = 0.0f; }
 
-                    theta = s_sector_start_deg[hs] + advance;
+                    /* 逐扇区微调在这里生效（闭环自校正的补偿量） */
+                    theta = s_sector_start_deg[hs] + s_angle_off[hs] + advance;
 
                     /* 极低速时 ω 太小，插值几乎不推进，此时用扇区中心更准
                      * （起始角是扇区边界，误差可达半个扇区宽）。 */
                     if (s_omega_meas < 100.0f)
                     {
-                        theta = s_hall_step_deg[hs];
+                        theta = s_hall_step_deg[hs] + s_angle_off[hs];
                     }
                 }
             }
             else
             {
                 /* 阶跃跟随（默认，或还没测到 ω）：用该状态的代表角度 */
-                theta = s_hall_step_deg[hs];
+                theta = s_hall_step_deg[hs] + s_angle_off[hs];
             }
 
             while (theta >= 360.0f) { theta -= 360.0f; }

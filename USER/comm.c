@@ -885,6 +885,45 @@ static void comm_handle_line(const char *cmd)
         return;
     }
 
+    /* ---- !AOF,<step>,<deg10>：设置某扇区的角度微调（闭环自校正用）---- */
+    if (strncmp(cmd, "AOF,", 4) == 0)
+    {
+        char *p2 = strchr(&cmd[4], ',');
+        long  st = atol(&cmd[4]);
+        long  dg = (p2 != 0) ? atol(p2 + 1) : 0;
+
+        if (bldc_angle_off_set((uint8_t)st, (int16_t)dg))
+        {
+            (void)snprintf(s_tx, sizeof(s_tx), "#OK,AOF,s=%ld,deg10=%ld\r\n", st, dg);
+        }
+        else
+        {
+            (void)snprintf(s_tx, sizeof(s_tx), "#ERR,AOF_RANGE\r\n");
+        }
+
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
+    /* ---- !AOG：读全部 6 个扇区的角度微调（单位 0.1 度）---- */
+    if (strcmp(cmd, "AOG") == 0)
+    {
+        (void)snprintf(s_tx, sizeof(s_tx), "#OK,AOG,%d,%d,%d,%d,%d,%d\r\n",
+                       (int)bldc_angle_off_get(1), (int)bldc_angle_off_get(2),
+                       (int)bldc_angle_off_get(3), (int)bldc_angle_off_get(4),
+                       (int)bldc_angle_off_get(5), (int)bldc_angle_off_get(6));
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
+    /* ---- !AOC：清零所有角度微调 ---- */
+    if (strcmp(cmd, "AOC") == 0)
+    {
+        bldc_angle_off_clear();
+        comm_print("#OK,AOC,cleared\r\n");
+        return;
+    }
+
     /* ---- !TBQ：按扇区统计平均转矩电流（诊断 1 倍频脉动）---- */
     if (strcmp(cmd, "TBQ") == 0)
     {
