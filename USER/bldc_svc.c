@@ -494,7 +494,12 @@ static volatile uint32_t s_sine_tick_cnt;
  *
  *    改成按目标转速算：稳态需求 ≈ 前馈公式 FF_OFFSET + FF_SLOPE × rpm，
  *    再夹在下面的上下限之间。 */
-#define SPEED_IQ_RUN_MIN     1200.0f    /* 保持电流下限（小目标时也要够转）*/
+/* ---- 两段式启动 ----
+ * 先在 SPEED_BOOT_RPM 站稳，再冲目标 —— 见 bldc_start_speed 的说明。 */
+#define SPEED_BOOT_RPM       500.0f     /* 启动阶段的目标转速 */
+#define SPEED_BOOT_SETTLE_MS 250U       /* 在这个转速稳定多久后切最终目标 */
+
+#define SPEED_IQ_RUN_MIN     1900.0f    /* 保持电流下限（500rpm 实测要 ~1900）*/
 #define SPEED_IQ_RUN_MAX     4200.0f    /* 保持电流上限（大目标时别太猛）*/
 #define SPEED_IQ_ACCEL       4200.0f    /* 加速期的电流下限（保证有加速余量）*/
 #define SPEED_IQ_START_MIN   2400.0f    /* 预励磁：先把转子吸到磁场方向上 */
@@ -620,7 +625,10 @@ static volatile uint32_t s_sine_tick_cnt;
 #define SPEED_RPM_MAX    7000.0f
 
 static bool  s_speed_mode;              /* true = 转速闭环 */
-static float s_speed_rpm_tgt;           /* 最终目标机械转速 */
+static float s_speed_rpm_tgt;           /* 当前目标机械转速（两段式启动时先等低速）*/
+static float s_speed_rpm_final;         /* 用户要的最终目标（两段式启动用）*/
+static bool  s_boot_phase;              /* true = 还停在低速启动阶段 */
+static uint16_t s_boot_settle_ms;       /* 在低速稳住多久了 */
 static float s_speed_rpm_ramp;          /* 经过斜坡限制后的目标（PI 实际跟随的对象）*/
 static float s_speed_integ;             /* 转速环积分（单位 mA）*/
 static volatile float s_speed_rpm_now;  /* 实测机械转速（给上位机看）*/
@@ -3690,20 +3698,24 @@ static void bldc_start_tick(void)
      *   结果是"抖一下 → 卸力 → 卡死"，永远起不来。
      *
      *   6 个边沿 = 转子完整转过一个电周期，是真的在连续旋转了，
-     *   这时候降电流才不会把它推回静止。 */
-    /* ⚠️ 除了"6 个边沿"，还要有**时间兜底**。
+     *   这时候降电流才不会把它推回静止。
      *
-     *   500rpm 时转一圈要 171ms，攒够 6 个边沿要 17ms —— 这段时间
-     *   6000mA 一直在推，对 500rpm（需求才 1600mA）就是 4 倍，
-     *   实测峰值冲到 765rpm（超调 53%）。
+     * ⚠️ 光等"6 个边沿"又太晚：
+     *   500rpm 时一个电周期要 171ms，这段时间 6000mA 一直在推，
+     *   实测冲到 751rpm（目标才 500，超调 50%）。转速环在低速时
+     *   反馈慢、刹车来不及，于是形成 304~751 的极限环振荡。
      *
-     *   但兜底时间不能太早：开环磁场要 400ms 才加速到 25200°/s，
-     *   在那之前转子还没被带起来，一降电流就卸力，启动直接失败
-     *   （试过 120ms，结果大部分档位都起不来）。取 500ms。 */
+     * ⚠️ 试过改用"转速判据"（erpm 折算 >150rpm 就降），结果更糟：
+     *   500rpm 目标时电流一降到 1450mA，转子立刻停住再也起不来 ——
+     *   因为从**静止**起步需要 6000mA，而 1450 只够"维持"不够"起步"。
+     *   转速判据在"刚起来"的瞬间就触发了，等于把起步电流撤掉了。
+     *
+     * 所以还是用边沿数（6 个 = 真的转过一个电周期），
+     * 牺牲一点超调，换取启动可靠。 */
     if ((edges >= 6U) && (s_start_iq_tgt > SPEED_IQ_RUN_MIN))
     {
         /* 按目标转速估"维持这个转速大概要多少电流"，用前馈公式。
-         * 这样 500rpm 目标就给它 1450mA 左右，而不是一刀切 2600。 */
+         * 这样 500rpm 目标就给它 1900mA 左右，而不是一刀切 2600。 */
         float rpm_goal = (s_speed_rpm_tgt > 100.0f) ? s_speed_rpm_tgt : 1000.0f;
         float run_iq   = SPEED_FF_OFFSET_MA + (rpm_goal * SPEED_FF_MA_PER_RPM);
 
@@ -3895,6 +3907,38 @@ static void bldc_speed_tick(void)
     rpm_now = (float)erpm / BLDC_POLE_PAIRS;
     s_speed_rpm_now = rpm_now;
 
+    /* ---- 两段式启动：低速站稳后切到最终目标 ----
+     *
+     * 判定"站稳"：转速落在 SPEED_BOOT_RPM 的 ±15% 以内，
+     * 并且连续保持 SPEED_BOOT_SETTLE_MS。一旦中途跑出这个范围就重新计时。
+     *
+     * 切过去之后 s_speed_rpm_tgt 变成用户要的值，斜坡（s_speed_rpm_ramp）
+     * 会自动从当前值继续往上爬 —— 所以加速是平滑的，不会二次冲击。 */
+    if (s_boot_phase)
+    {
+        float lo = SPEED_BOOT_RPM * 0.85f;
+        float hi = SPEED_BOOT_RPM * 1.15f;
+
+        if ((rpm_now >= lo) && (rpm_now <= hi))
+        {
+            if (s_boot_settle_ms < 60000U)
+            {
+                ++s_boot_settle_ms;
+            }
+
+            if (s_boot_settle_ms >= SPEED_BOOT_SETTLE_MS)
+            {
+                s_boot_phase     = false;
+                s_speed_rpm_tgt  = s_speed_rpm_final;
+                s_boot_settle_ms = 0U;
+            }
+        }
+        else
+        {
+            s_boot_settle_ms = 0U;
+        }
+    }
+
     /* ---- 启动自恢复 ----
      *
      * 切到闭环后如果一直不转（转速恒为 0），说明这次自启动没成功 ——
@@ -4048,7 +4092,36 @@ bool bldc_start_speed(float rpm)
     if (rpm < SPEED_RPM_MIN) { rpm = SPEED_RPM_MIN; }
     if (rpm > SPEED_RPM_MAX) { rpm = SPEED_RPM_MAX; }
 
+    /* ---- 两段式启动：先在低速站稳，再冲到目标 ----
+     *
+     * 为什么必须分开：
+     *   从**静止**起步和从"已经在转"加速，是完全不同的两件事。
+     *   前者要突破静摩擦（这台电机需要 6000mA 才动），
+     *   后者没有静摩擦，用不大的电流就能平滑加速。
+     *
+     *   如果直接从静止冲 5000rpm，转速环会一直给大电流，
+     *   3000mA 的去推 500rpm 就是 2 倍，必然冲过头再刹车，体感很顿。
+     *
+     * 做法：
+     *   阶段1  目标设成 SPEED_BOOT_RPM（低速），用适合低速的小电流稳住
+     *   阶段2  转速稳定后，把目标切到用户要的转速，让斜坡平滑加速
+     *
+     * 用户设的目标本来就低于低速门槛时，直接一段到位（没必要两段）。 */
+    s_speed_rpm_final = rpm;
+
+    /* ⚠️ 两段式启动已停用（2026-12-31）。
+     *
+     * 实测：500rpm 的稳态波动有 26.6%，转速一直跑出 ±15% 的"站稳"窗口，
+     * settle 计时被反复重置，永远切不到最终目标 —— 结果大部分档位
+     * 卡在 500rpm 就上不去了，比单段还差。
+     *
+     * 要重新启用得先把低速稳态做稳（那是转速反馈延迟导致的，
+     * 不是调参能解决的）。代码和 SPEED_BOOT_* 参数保留在这里。 */
     s_speed_rpm_tgt = rpm;
+    s_boot_phase    = false;
+
+    s_boot_settle_ms = 0U;
+
     s_speed_integ   = 0.0f;
     s_speed_mode    = true;
 
@@ -4080,7 +4153,11 @@ void bldc_set_speed(float rpm)
     if (rpm < SPEED_RPM_MIN) { rpm = SPEED_RPM_MIN; }
     if (rpm > SPEED_RPM_MAX) { rpm = SPEED_RPM_MAX; }
 
-    s_speed_rpm_tgt = rpm;
+    /* 运行中改目标：直接生效，同时取消两段式的低速阶段
+     * （用户明确要新目标了，没必要还卡在 500rpm 上）。 */
+    s_speed_rpm_final = rpm;
+    s_speed_rpm_tgt   = rpm;
+    s_boot_phase      = false;
 
     /* 目标大幅下降时清掉积分，否则它会顶着大电流迟迟不降速 */
     if (rpm < ((float)bldc_erpm() / BLDC_POLE_PAIRS))
