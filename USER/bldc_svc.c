@@ -439,7 +439,7 @@ static volatile uint32_t s_sine_tick_cnt;
  *   要让相位裕度够，控制带宽必须 < 1/(2π×5×17.2ms) ≈ 1.8Hz。
  *   取 Kp ≈ 稳态增益 × 2 = 3 mA/rpm，Ki 相应降到 8。 */
 #define SPEED_KP         4.0f
-#define SPEED_KI         90.0f
+#define SPEED_KI         40.0f
 
 /* 目标转速的爬升速率（rpm/s）。
  *
@@ -490,7 +490,7 @@ static volatile uint32_t s_sine_tick_cnt;
  * 所以起步必须用大电流（SPEED_IQ_STARTUP），但只要转子动起来，
  * 维持转动就不需要那么大 —— 立刻降到 SPEED_IQ_RUN（见 start_tick）。
  * 这就是"起步有力、加速平顺"的来源，而不是一直用 6000mA 猛推。 */
-#define SPEED_IQ_STARTUP     6000.0f    /* 起步电流（突破静摩擦）*/
+#define SPEED_IQ_STARTUP     5200.0f    /* 起步电流（实测临界 4500~6000，取中偏上）*/
 /* ---- 转起来之后的保持电流 ----
  *
  * ⚠️ 不能写死一个值。原来固定 2600mA，对 5000rpm 刚好，
@@ -643,6 +643,7 @@ static bool  s_boot_phase;              /* true = 还停在低速启动阶段 */
 static uint16_t s_boot_settle_ms;       /* 在低速稳住多久了 */
 static float s_speed_rpm_ramp;          /* 经过斜坡限制后的目标（PI 实际跟随的对象）*/
 static float s_speed_integ;             /* 转速环积分（单位 mA）*/
+static uint32_t s_speed_integ_ms;       /* 上次积分时刻（算真实 dt 用）*/
 static volatile float s_speed_rpm_now;  /* 实测机械转速（给上位机看）*/
 
 /* ---- 启动自恢复 ----
@@ -3739,8 +3740,11 @@ static void bldc_start_tick(void)
      *   因为从**静止**起步需要 6000mA，而 1450 只够"维持"不够"起步"。
      *   转速判据在"刚起来"的瞬间就触发了，等于把起步电流撤掉了。
      *
-     * 所以还是用边沿数（6 个 = 真的转过一个电周期），
-     * 牺牲一点超调，换取启动可靠。 */
+     * 也试过降到 2 个边沿（想更早卸力）：
+     *   500rpm 时 57ms 就降，结果电流一降到 1900mA 转子立刻停住 ——
+     *   1900 突破不了静摩擦（实测要 6000）。所以太早也不行。
+     *
+     * 结论：开环阶段就老老实实给 6000mA，等切闭环后由转速环接管。 */
     if ((edges >= 6U) && (s_start_iq_tgt > SPEED_IQ_RUN_MIN))
     {
         /* 按目标转速估"维持这个转速大概要多少电流"，用前馈公式。
@@ -4025,30 +4029,47 @@ static void bldc_speed_tick(void)
 
     err = s_speed_rpm_ramp - rpm_now;
 
-    /* ---- 前馈 + 比例 + 慢积分 ----
+    /* ---- 前馈 + 比例 + 积分 ----
      *
      * 前馈：给出"维持这个转速大概需要多少电流"（实测拟合，见 SPEED_FF_*）
      * 比例：快速纠正偏差
-     * 积分：只用来消除残余稳态误差，**必须很慢**
+     * 积分：只用来消除残余稳态误差
      *
-     * 为什么积分必须慢：
-     *   之前用 Ki=40 时，转速一旦掉到 0 就会猛积，把 iq 顶到 6000mA，
-     *   冲过目标后积分又反向猛积、iq 砍到负值，形成"一起一停"。
-     *   Ki=40 → 误差 100rpm 时每秒积 4000mA，太猛了。
+     * ⚠️ 积分步长必须用**实际经过的时间**，不能用固定常数。
      *
-     *   现在 Ki=10（每秒 1000mA），加上前馈已经承担了主要电流，
-     *   积分只需要补那百分之几的差，不会失控。
-     *   实测前馈版本波动只有 1~2%，说明系统很稳，慢积分足够。
+     *   这里踩过一个很隐蔽的坑：
+     *     原来写的是 integ_step = KI * err * 0.001f（注释说 0.001 = 1ms），
+     *     而 PI 的执行周期曾经是"每圈一次"—— 500rpm 时 171ms 一次，
+     *     5000rpm 时 1.7ms 一次。同一个 0.001 系数，
+     *     在 500rpm 下相当于每秒积 5.85 次，在 5000rpm 下积 588 次，
+     *     差了 100 倍 —— 同一套 KI 在不同转速下行为完全不同。
      *
-     * 积分限幅 ±1200mA：即使积分跑到头，也只相当于把前馈偏移 1200mA，
-     * 不会出现"积分独自把电流顶满"的情况。 */
+     *     后来把 PI 改成固定 2ms 节拍（SPEED_PI_PERIOD_MS），
+     *     积分频率统一变成每秒 500 次，比低速时又快了 85 倍，
+     *     再叠加 KI 从 40 提到 90 —— 总共快约 192 倍。
+     *     结果加速时积分瞬间冲到 ±1200mA 限幅、然后反向，
+     *     转速一路哆嗦着往上爬（实测用户能明显感觉到）。
+     *
+     *   现在用 bsp_time_ms() 的真实间隔算 dt，积分速率就与执行频率无关了：
+     *     KI 的物理含义固定为"每秒积 KI × err 毫安"，
+     *     不管 PI 是 2ms 还是 20ms 跑一次，每秒的积分量都一样。 */
     {
-        float integ_step = SPEED_KI * err * 0.001f;     /* 0.001 = 1ms */
+        uint32_t now_ms = bsp_time_ms();
+        float    dt_s   = (float)(now_ms - s_speed_integ_ms) * 0.001f;
 
-        s_speed_integ += integ_step;
+        /* 第一次调用、或者间隔异常（超过 100ms）时，按 PI 周期估算 */
+        if ((s_speed_integ_ms == 0U) || (dt_s <= 0.0f) || (dt_s > 0.1f))
+        {
+            dt_s = (float)SPEED_PI_PERIOD_MS * 0.001f;
+        }
 
-        if (s_speed_integ > 1200.0f)  { s_speed_integ = 1200.0f; }
-        if (s_speed_integ < -1200.0f) { s_speed_integ = -1200.0f; }
+        s_speed_integ_ms = now_ms;
+
+        s_speed_integ += SPEED_KI * err * dt_s;
+
+        /* 积分也非对称：负向（制动）收窄到 -500，理由同上 */
+        if (s_speed_integ > 1200.0f) { s_speed_integ = 1200.0f; }
+        if (s_speed_integ < -500.0f) { s_speed_integ = -500.0f; }
     }
 
     p_term = SPEED_KP * err;
@@ -4064,8 +4085,21 @@ static void bldc_speed_tick(void)
      *
      * 限到 ±4000mA：加速仍然有力（加前馈后总量约 6000~8000mA），
      * 但不会把 15A 全砸上去。实测超调明显减小。 */
-    if (p_term >  4000.0f) { p_term =  4000.0f; }
-    if (p_term < -4000.0f) { p_term = -4000.0f; }
+    /* ⚠️ 非对称限幅：加速方向给足，制动方向收窄。
+     *
+     *   对称限幅 ±4000 时，500rpm 的启动会出现：
+     *     6000mA 把转速推到 779（超调 56%）→ 转速环看到误差 -279，
+     *     P 项直接给 -1116mA、积分也在负向猛积 → 电流砍到 276mA
+     *     → 转速掉到 335（-33%）→ 再加速 → 又冲过 …… 来回摆。
+     *
+     *   低速时转速反馈一圈才更新一次（500rpm 是 171ms），
+     *   这么强的制动力根本来不及收手，必然过冲。
+     *
+     *   所以：加速侧保持 4000（要有力），制动侧收到 900（够用就好）。
+     *   转速超调后靠"柔和收力 + 自然摩擦衰减"落回目标，
+     *   而不是一脚刹车再重新起步。 */
+    if (p_term > 4000.0f) { p_term = 4000.0f; }
+    if (p_term < -900.0f) { p_term = -900.0f; }
 
     out = SPEED_FF_OFFSET_MA + (s_speed_rpm_ramp * SPEED_FF_MA_PER_RPM)
         + p_term + s_speed_integ;
@@ -4160,8 +4194,9 @@ bool bldc_start_speed(float rpm)
 
     s_boot_settle_ms = 0U;
 
-    s_speed_integ   = 0.0f;
-    s_speed_mode    = true;
+    s_speed_integ    = 0.0f;
+    s_speed_integ_ms = 0U;
+    s_speed_mode     = true;
 
     /* 斜坡从 0 开始：避免启动瞬间目标从 0 跳到 3000 造成的大电流冲击。
      * 由 SPEED_RAMP_RPM_S 控制爬升速率，PI 跟随的始终是这个中间量。 */
