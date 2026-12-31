@@ -1,0 +1,1751 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>FOC 控制台 · 222</title>
+<style>
+/* ==========================================================================
+   Design tokens —— 取自 Apple HIG（iOS/iPadOS 语义色 + macOS 文字层级）
+
+   主题策略：
+     1. 默认跟随系统（prefers-color-scheme）
+     2. 用户手动切换后写 data-theme，优先于系统
+     3. 加 ?theme=dark|light 到 URL 可强制指定（方便截图和演示）
+   ========================================================================== */
+:root {
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
+          "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+
+  --label:      #000;
+  --label-2:    rgba(60,60,67,.60);
+  --label-3:    rgba(60,60,67,.30);
+  --separator:  rgba(60,60,67,.20);
+
+  --bg:         #f2f2f7;   /* grouped background（页面） */
+  --cell:       #ffffff;   /* grouped cell（卡片） */
+  --cell-2:     #f7f7fa;   /* 卡片内次级面 */
+
+  --tint:       #0071e3;
+  --tint-hover: #0077ed;
+  --green:      #34c759;
+  --red:        #ff383c;
+  --orange:     #ff8d28;
+  --purple:     #6155f5;
+
+  --card-edge:  transparent;
+
+  --radius-card: 16px;
+  --radius-cell: 10px;
+  --radius-pill: 980px;
+
+  --ease: cubic-bezier(.28,.11,.32,1);
+}
+
+/* 深色变量集中一处，系统偏好和手动切换都引用它 */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --label:     #fff;
+    --label-2:   rgba(235,235,245,.60);
+    --label-3:   rgba(235,235,245,.30);
+    --separator: rgba(84,84,88,.50);
+
+    --bg:        #000;
+    --cell:      #1c1c1e;
+    --cell-2:    #2c2c2e;
+
+    --tint:      #0091ff;
+    --tint-hover:#3aa9ff;
+    --green:     #30d158;
+    --red:       #ff4245;
+    --orange:    #ff9230;
+    --purple:    #6d7cff;
+
+    /* 深色下 #000 背景和 #1c1c1e 卡片差异很小，
+     * 实测截图上几乎分不出层次。加一道极淡的描边把卡片"托"起来。 */
+    --card-edge: rgba(255,255,255,.075);
+  }
+}
+
+:root[data-theme="dark"] {
+  --label:     #fff;
+  --label-2:   rgba(235,235,245,.60);
+  --label-3:   rgba(235,235,245,.30);
+  --separator: rgba(84,84,88,.50);
+
+  --bg:        #000;
+  --cell:      #1c1c1e;
+  --cell-2:    #2c2c2e;
+
+  --tint:      #0091ff;
+  --tint-hover:#3aa9ff;
+  --green:     #30d158;
+  --red:       #ff4245;
+  --orange:    #ff9230;
+  --purple:    #6d7cff;
+
+  --card-edge: rgba(255,255,255,.075);
+}
+
+html { color-scheme: light dark; }
+:root[data-theme="dark"]  { color-scheme: dark; }
+:root[data-theme="light"] { color-scheme: light; }
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--label);
+  font-family: var(--font);
+  font-size: 15px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* 数字统一等宽，避免读数跳动时左右晃 */
+.num {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum";
+}
+
+/* ==========================================================================
+   顶栏 —— sticky + 背景模糊（Apple 的 scroll edge 效果）
+   ========================================================================== */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 56px;
+  padding: 0 20px;
+  background: color-mix(in srgb, var(--bg) 78%, transparent);
+  backdrop-filter: saturate(180%) blur(20px);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  border-bottom: .5px solid var(--separator);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -.01em;
+  white-space: nowrap;
+}
+
+.brand-mark {
+  width: 24px; height: 24px;
+  border-radius: 7px;
+  background: linear-gradient(145deg, var(--tint), var(--purple));
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.brand-mark svg { width: 14px; height: 14px; stroke: #fff; }
+
+.brand-sub {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--label-2);
+  margin-left: 2px;
+}
+
+.spacer { flex: 1; }
+
+/* 连接状态胶囊 */
+.pill-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 13px;
+  border-radius: var(--radius-pill);
+  background: var(--cell-2);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--label-2);
+  white-space: nowrap;
+}
+
+.dot {
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: var(--label-3);
+  flex: none;
+  transition: background .3s var(--ease);
+}
+.dot.on   { background: var(--green); box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 22%, transparent); }
+.dot.err  { background: var(--red);   box-shadow: 0 0 0 3px color-mix(in srgb, var(--red) 22%, transparent); }
+.dot.busy { background: var(--orange); animation: pulse 1.1s ease-in-out infinite; }
+
+@keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
+
+/* ==========================================================================
+   按钮 —— 44px 命中区，按下缩放到 .97，绝不用涟漪
+   ========================================================================== */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 44px;
+  padding: 0 22px;
+  border: none;
+  border-radius: var(--radius-pill);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 590;
+  letter-spacing: -.01em;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  transition: background .2s var(--ease), opacity .2s var(--ease),
+              transform .12s var(--ease), filter .2s var(--ease);
+}
+.btn:active:not(:disabled) { transform: scale(.97); }
+.btn:disabled { opacity: .38; cursor: default; }
+.btn:focus-visible { outline: 2.5px solid var(--tint); outline-offset: 3px; }
+
+.btn-filled { background: var(--tint); color: #fff; }
+.btn-filled:hover:not(:disabled) { background: var(--tint-hover); }
+
+.btn-gray { background: var(--cell-2); color: var(--tint); }
+.btn-gray:hover:not(:disabled) { background: color-mix(in srgb, var(--tint) 10%, var(--cell-2)); }
+
+.btn-danger { background: color-mix(in srgb, var(--red) 12%, transparent); color: var(--red); }
+.btn-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--red) 20%, transparent); }
+
+.btn-sm { min-height: 34px; padding: 0 15px; font-size: 13px; }
+
+/* 图标按钮 —— 圆形，44px 命中区，hover 有明确反馈 */
+.btn-icon {
+  width: 44px; height: 44px;
+  display: grid;
+  place-items: center;
+  border: none;
+  background: transparent;
+  border-radius: 50%;
+  cursor: pointer;
+  color: var(--label-2);
+  transition: background .2s var(--ease), color .2s var(--ease),
+              transform .12s var(--ease);
+}
+.btn-icon svg { width: 19px; height: 19px; stroke: currentColor; }
+.btn-icon:hover { background: var(--cell-2); color: var(--label); }
+.btn-icon:active { transform: scale(.92); }
+.btn-icon:focus-visible { outline: 2.5px solid var(--tint); outline-offset: 2px; }
+
+/* ==========================================================================
+   布局
+   ========================================================================== */
+.page {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding: 20px 20px 56px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.card {
+  background: var(--cell);
+  border-radius: var(--radius-card);
+  padding: 20px;
+  box-shadow: inset 0 0 0 .5px var(--card-edge);
+}
+
+.card-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.card-title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: .02em;
+  text-transform: uppercase;
+  color: var(--label-2);
+}
+.card-note {
+  margin-left: auto;
+  font-size: 12.5px;
+  color: var(--label-3);
+}
+
+/* ==========================================================================
+   主状态区 —— 一个巨大数字，其余退后
+   ========================================================================== */
+.hero {
+  display: flex;
+  align-items: center;
+  gap: 28px;
+  flex-wrap: wrap;
+}
+
+.hero-main { flex: 1; min-width: 220px; }
+
+.hero-value {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  line-height: 1;
+}
+.hero-number {
+  font-size: 56px;
+  font-weight: 590;
+  letter-spacing: -.028em;
+  transition: color .35s var(--ease);
+}
+.hero-unit {
+  font-size: 19px;
+  font-weight: 500;
+  color: var(--label-2);
+  letter-spacing: -.01em;
+}
+.hero-sub {
+  margin-top: 8px;
+  font-size: 14px;
+  color: var(--label-2);
+}
+
+/* 状态徽章 */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 13px;
+  border-radius: var(--radius-pill);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -.005em;
+  background: var(--cell-2);
+  color: var(--label-2);
+  transition: background .3s var(--ease), color .3s var(--ease);
+}
+.badge.run   { background: color-mix(in srgb, var(--green) 14%, transparent); color: var(--green); }
+.badge.fault { background: color-mix(in srgb, var(--red) 14%, transparent);   color: var(--red); }
+.badge.idle  { background: var(--cell-2); color: var(--label-2); }
+
+/* ==========================================================================
+   指标网格
+   ========================================================================== */
+/* 指标网格
+ *
+ * ⚠️ 不要用 "gap:1px + 容器背景色" 来做分隔线：
+ *    auto-fit 下 1fr 的小数列宽会舍入，容器背景从最后一列右侧
+ *    露出一条月牙形的缝隙（跟随 border-radius），实测截图可见。
+ *    改成每个 cell 自己画右边框和下边框，行列数固定，边界精确。 */
+.metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0;
+  border: .5px solid var(--separator);
+  border-radius: var(--radius-cell);
+  overflow: hidden;
+}
+.metric {
+  background: var(--cell);
+  padding: 14px 16px;
+  border-right: .5px solid var(--separator);
+  border-bottom: .5px solid var(--separator);
+}
+.metric:nth-child(3n)      { border-right: none; }
+.metric:nth-last-child(-n+3) { border-bottom: none; }
+.metric-label {
+  font-size: 12.5px;
+  color: var(--label-2);
+  margin-bottom: 5px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.metric-value {
+  font-size: 21px;
+  font-weight: 590;
+  letter-spacing: -.02em;
+  line-height: 1.15;
+}
+.metric-unit {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--label-3);
+  margin-left: 3px;
+}
+
+/* ==========================================================================
+   控制
+   ========================================================================== */
+.control-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.slider-wrap { flex: 1; min-width: 230px; }
+
+.slider-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 9px;
+}
+.slider-label { font-size: 14px; color: var(--label-2); }
+.slider-readout {
+  font-size: 17px;
+  font-weight: 590;
+  letter-spacing: -.01em;
+}
+
+/* 自定义 range —— 苹果风格细轨 + 白色圆钮 */
+input[type=range] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 28px;
+  background: transparent;
+  cursor: pointer;
+  margin: 0;
+}
+input[type=range]::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(to right,
+              var(--tint) 0%, var(--tint) var(--fill, 40%),
+              var(--separator) var(--fill, 40%), var(--separator) 100%);
+}
+input[type=range]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 24px; height: 24px;
+  margin-top: -10px;
+  border-radius: 50%;
+  background: #fff;
+  border: .5px solid rgba(0,0,0,.10);
+  box-shadow: 0 1px 4px rgba(0,0,0,.16), 0 0 0 .5px rgba(0,0,0,.04);
+  transition: transform .15s var(--ease);
+}
+input[type=range]:active::-webkit-slider-thumb { transform: scale(1.12); }
+input[type=range]:disabled { opacity: .4; cursor: default; }
+
+.actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* ==========================================================================
+   曲线
+   ========================================================================== */
+.charts { display: flex; flex-direction: column; gap: 14px; }
+
+.chart {
+  position: relative;
+  background: var(--cell-2);
+  border-radius: var(--radius-cell);
+  padding: 12px 14px 8px;
+}
+.chart-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 6px;
+  font-size: 12.5px;
+  color: var(--label-2);
+}
+.chart-legend { display: flex; align-items: center; gap: 5px; }
+.chart-swatch { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+.chart-now {
+  margin-left: auto;
+  font-size: 13px;
+  font-weight: 590;
+  color: var(--label);
+}
+canvas { display: block; width: 100%; height: 88px; }
+
+/* ==========================================================================
+   日志
+   ========================================================================== */
+.logbox {
+  height: 168px;
+  overflow-y: auto;
+  background: var(--cell-2);
+  border-radius: var(--radius-cell);
+  padding: 11px 13px;
+  font-family: "SF Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.65;
+  scroll-behavior: smooth;
+}
+.logbox div { white-space: pre-wrap; word-break: break-all; }
+.log-tx  { color: var(--tint); }
+.log-rx  { color: var(--label-2); }
+.log-err { color: var(--red); }
+.log-sys { color: var(--label-3); }
+
+/* 诊断抽屉
+ *
+ * summary 本身是一行可点击区域，不用灰底 —— 否则看起来像按钮，
+ * 和"展开查看更多"的语义不符。用留白 + 右侧箭头表达可展开。 */
+.details { border-radius: var(--radius-cell); background: transparent; }
+.details summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 0;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--label);
+  user-select: none;
+  transition: color .2s var(--ease);
+  border-radius: var(--radius-cell);
+}
+.details summary:hover { color: var(--tint); }
+.details summary::-webkit-details-marker { display: none; }
+.details summary::after {
+  content: "";
+  width: 7px; height: 7px;
+  margin-left: auto;
+  border-right: 1.8px solid var(--label-3);
+  border-bottom: 1.8px solid var(--label-3);
+  transform: rotate(45deg) translateY(-2px);
+  transition: transform .25s var(--ease);
+}
+.details[open] summary::after { transform: rotate(-135deg) translateY(-2px); }
+.details-body {
+  padding: 4px 0 16px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  animation: expand .28s var(--ease);
+}
+@keyframes expand { from { opacity: 0; transform: translateY(-6px) } to { opacity: 1; transform: none } }
+
+.diag-item {
+  background: var(--cell-2);
+  border-radius: 8px;
+  padding: 11px 13px;
+}
+.diag-key { font-size: 12px; color: var(--label-2); }
+.diag-val { font-size: 15px; font-weight: 590; margin-top: 2px; }
+
+/* 命令输入 */
+.cmd-row { display: flex; gap: 8px; margin-top: 12px; }
+.cmd-input {
+  flex: 1;
+  min-height: 44px;
+  padding: 0 15px;
+  border: .5px solid var(--separator);
+  border-radius: var(--radius-cell);
+  background: var(--cell);
+  color: var(--label);
+  font: inherit;
+  font-size: 14px;
+}
+.cmd-input:focus {
+  outline: none;
+  border-color: var(--tint);
+  box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--tint) 18%, transparent);
+}
+
+/* 空状态 */
+.empty {
+  text-align: center;
+  padding: 36px 20px;
+  color: var(--label-2);
+  font-size: 14.5px;
+  line-height: 1.6;
+}
+
+/* 未连接时禁用整个操作区
+ * opacity 用 .55 而不是 .42 —— 实测 .42 时文字几乎读不出来，
+ * 而这里仍然需要让用户看清"待会儿要操作什么"。 */
+.gated { transition: opacity .3s var(--ease), filter .3s var(--ease); }
+.gated.off { opacity: .55; filter: saturate(.35); pointer-events: none; }
+
+@media (max-width: 620px) {
+  .page { padding: 14px 14px 44px; gap: 12px; }
+  .card { padding: 16px; border-radius: 14px; }
+  .hero-number { font-size: 44px; }
+  .topbar { padding: 0 14px; gap: 10px; }
+  .brand-sub { display: none; }
+
+  /* 2 列时重新计算分隔线：先清掉 3 列的规则，再按 2 列画 */
+  .metrics { grid-template-columns: repeat(2, 1fr); }
+  .metric:nth-child(3n)        { border-right: .5px solid var(--separator); }
+  .metric:nth-child(2n)        { border-right: none; }
+  .metric:nth-last-child(-n+3) { border-bottom: .5px solid var(--separator); }
+  .metric:nth-last-child(-n+2) { border-bottom: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .001ms !important;
+    transition-duration: .001ms !important;
+  }
+}
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke-width="2.4" stroke-linecap="round">
+        <path d="M12 3v18M3 12h18"/>
+      </svg>
+    </span>
+    <span>FOC 控制台</span>
+    <span class="brand-sub">STM32H743 · 222</span>
+  </div>
+  <div class="spacer"></div>
+  <span class="pill-status" id="connState">
+    <span class="dot" id="connDot"></span>
+    <span id="connText">未连接</span>
+  </span>
+  <button class="btn-icon" id="btnTheme" title="切换深浅色" aria-label="切换深浅色">
+    <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="4.2"/>
+      <path d="M12 2.6v2.2M12 19.2v2.2M4.4 4.4l1.6 1.6M18 18l1.6 1.6M2.6 12h2.2M19.2 12h2.2M4.4 19.6L6 18M18 6l1.6-1.6"/>
+    </svg>
+  </button>
+  <button class="btn btn-gray btn-sm" id="btnConnect">连接</button>
+</header>
+
+<main class="page">
+
+  <!-- 主状态 -->
+  <section class="card">
+    <div class="hero">
+      <div class="hero-main">
+        <div class="hero-value">
+          <span class="hero-number num" id="rpm">0</span>
+          <span class="hero-unit">rpm</span>
+        </div>
+        <div class="hero-sub">
+          <span class="num" id="erpm">0</span> erpm · 电角度 <span class="num" id="theta">0°</span>
+          <span id="targetNote" style="margin-left:10px"></span>
+        </div>
+      </div>
+      <span class="badge idle" id="stateBadge">未运行</span>
+    </div>
+
+    <div class="metrics" style="margin-top:20px">
+      <div class="metric">
+        <div class="metric-label">q 轴电流</div>
+        <div class="metric-value num" id="iq">—<span class="metric-unit">A</span></div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">d 轴电流</div>
+        <div class="metric-value num" id="id">—<span class="metric-unit">A</span></div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">调制深度</div>
+        <div class="metric-value num" id="vq">—<span class="metric-unit">%</span></div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">母线电压</div>
+        <div class="metric-value num" id="vbus">—<span class="metric-unit">V</span></div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">温度</div>
+        <div class="metric-value num" id="temp">—<span class="metric-unit">℃</span></div>
+      </div>
+      <div class="metric">
+        <div class="metric-label">霍尔状态</div>
+        <div class="metric-value num" id="hall">—<span class="metric-unit">/6</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 控制 -->
+  <section class="card gated off" id="controlCard">
+    <div class="card-head">
+      <span class="card-title">运行控制</span>
+      <span class="card-note">启动需板子已上电并完成零点校准</span>
+    </div>
+
+    <div class="control-row" style="margin-bottom:16px">
+      <div class="slider-wrap">
+        <div class="slider-head">
+          <span class="slider-label">目标转速</span>
+          <span class="slider-readout num"><span id="rpmTarget">3000</span> rpm</span>
+        </div>
+        <input type="range" id="rpmSlider" min="500" max="7000" step="100" value="3000"
+               aria-label="目标转速，rpm">
+      </div>
+    </div>
+
+    <div class="actions">
+      <button class="btn btn-filled" id="btnStart">启动</button>
+      <button class="btn btn-danger" id="btnStop">停止</button>
+      <button class="btn btn-gray" id="btnCal">零点校准</button>
+    </div>
+  </section>
+
+  <!-- 曲线 -->
+  <section class="card gated off" id="chartCard">
+    <div class="card-head">
+      <span class="card-title">实时曲线</span>
+      <span class="card-note">最近 12 秒</span>
+    </div>
+    <div class="charts">
+      <div class="chart">
+        <div class="chart-head">
+          <span class="chart-legend"><span class="chart-swatch" style="background:var(--tint)"></span>q 轴</span>
+          <span class="chart-legend"><span class="chart-swatch" style="background:var(--orange)"></span>d 轴</span>
+          <span class="chart-now num" id="chartIqNow">—</span>
+        </div>
+        <canvas id="chartCurrent"></canvas>
+      </div>
+      <div class="chart">
+        <div class="chart-head">
+          <span class="chart-legend"><span class="chart-swatch" style="background:var(--green)"></span>转速</span>
+          <span class="chart-now num" id="chartRpmNow">—</span>
+        </div>
+        <canvas id="chartSpeed"></canvas>
+      </div>
+    </div>
+  </section>
+
+  <!-- 三相电流波形（示波器） -->
+  <section class="card" id="waveCard">
+    <div class="card-head">
+      <span class="card-title">三相电流波形</span>
+      <span class="card-note" id="waveInfo">点「抓取」取一段</span>
+    </div>
+
+    <div class="chart">
+      <div class="chart-head">
+        <span class="chart-legend"><span class="chart-swatch" style="background:var(--red)"></span>A 相</span>
+        <span class="chart-legend"><span class="chart-swatch" style="background:var(--green)"></span>B 相</span>
+        <span class="chart-legend"><span class="chart-swatch" style="background:var(--tint)"></span>C 相</span>
+        <span class="chart-now num" id="wavePeak">—</span>
+      </div>
+      <canvas id="chartWave" style="height:150px"></canvas>
+    </div>
+
+    <div class="actions" style="margin-top:12px">
+      <button class="btn btn-filled btn-small" id="btnWave">抓取波形</button>
+      <span class="muted small" id="waveHint">采样 25 kHz · 256 点 · 共 10.24 ms</span>
+    </div>
+  </section>
+
+  <!-- 诊断 -->
+  <section class="card">
+    <div class="card-head">
+      <span class="card-title">诊断</span>
+    </div>
+
+    <details class="details">
+      <summary>内部状态</summary>
+      <div class="details-body">
+        <div class="diag-item"><div class="diag-key">实测角速度 ω</div><div class="diag-val num" id="dOmega">—</div></div>
+        <div class="diag-item"><div class="diag-key">电流参考</div><div class="diag-val num" id="dRef">—</div></div>
+        <div class="diag-item"><div class="diag-key">霍尔边沿累计</div><div class="diag-val num" id="dEdges">—</div></div>
+        <div class="diag-item"><div class="diag-key">插值</div><div class="diag-val" id="dInterp">—</div></div>
+        <div class="diag-item"><div class="diag-key">三相占空比</div><div class="diag-val num" id="dDuty" style="font-size:13px">—</div></div>
+        <div class="diag-item"><div class="diag-key">故障标志</div><div class="diag-val num" id="dFault">—</div></div>
+      </div>
+
+      <div class="cmd-row">
+        <input class="cmd-input" id="cmdInput" placeholder="直接输入命令，例如 !THD 或 !OMG"
+               aria-label="自定义命令" spellcheck="false">
+        <button class="btn btn-gray" id="btnSend">发送</button>
+      </div>
+    </details>
+  </section>
+
+  <!-- 日志 -->
+  <section class="card">
+    <div class="card-head">
+      <span class="card-title">通信日志</span>
+      <span class="card-note"><span id="logCount">0</span> 条</span>
+      <button class="btn btn-gray btn-sm" id="btnClearLog" style="margin-left:12px">清空</button>
+    </div>
+    <div class="logbox" id="logBox"></div>
+  </section>
+
+</main>
+
+<script>
+"use strict";
+
+/* ==========================================================================
+   配置
+   ========================================================================== */
+const CFG = {
+  baud: 115200,
+  polePairs: 7,             // 14 块磁铁 = 14 极 = 7 对极
+  pollMs: 220,              // 遥测轮询周期
+  chartPoints: 140,         // 12 秒 × ~12 点/秒
+  rpmMin: 500,
+  rpmMax: 7000,             // 320KV × 24V 空载约 7680
+};
+
+/* ==========================================================================
+   元素引用
+   ========================================================================== */
+const $ = (id) => document.getElementById(id);
+const el = {
+  connDot: $('connDot'), connText: $('connText'), btnConnect: $('btnConnect'),
+  btnTheme: $('btnTheme'),
+  rpm: $('rpm'), erpm: $('erpm'), theta: $('theta'), stateBadge: $('stateBadge'),
+  targetNote: $('targetNote'),
+  iq: $('iq'), id: $('id'), vq: $('vq'), vbus: $('vbus'), temp: $('temp'), hall: $('hall'),
+  iqSlider: $('rpmSlider'), iqTarget: $('rpmTarget'),
+  btnStart: $('btnStart'), btnStop: $('btnStop'), btnCal: $('btnCal'),
+  controlCard: $('controlCard'), chartCard: $('chartCard'),
+  chartCurrent: $('chartCurrent'), chartSpeed: $('chartSpeed'),
+  chartWave: $('chartWave'), btnWave: $('btnWave'),
+  waveInfo: $('waveInfo'), wavePeak: $('wavePeak'),
+  chartIqNow: $('chartIqNow'), chartRpmNow: $('chartRpmNow'),
+  logBox: $('logBox'), logCount: $('logCount'), btnClearLog: $('btnClearLog'),
+  cmdInput: $('cmdInput'), btnSend: $('btnSend'),
+  dOmega: $('dOmega'), dRef: $('dRef'), dEdges: $('dEdges'),
+  dInterp: $('dInterp'), dDuty: $('dDuty'), dFault: $('dFault'),
+};
+
+/* ==========================================================================
+   主题
+   ========================================================================== */
+const THEME_KEY = 'foc-console-theme';
+
+function applyTheme(theme) {
+  if (theme === 'dark' || theme === 'light') {
+    document.documentElement.dataset.theme = theme;
+  } else {
+    delete document.documentElement.dataset.theme;   // 跟随系统
+  }
+  /* 主题变了要按新色值重画曲线。
+   * 用 setTimeout 而不是直接调用：initTheme 在本脚本靠前的位置执行，
+   * 那时 S / setupCanvas 还没初始化，直接调用会抛 ReferenceError。
+   * 推到下一轮事件循环，等整个脚本跑完再画。 */
+  setTimeout(() => { try { drawCharts(); } catch (_) {} }, 0);
+}
+
+(function initTheme() {
+  // URL 优先（?theme=dark），其次本地记忆，否则跟随系统
+  const fromUrl = new URLSearchParams(location.search).get('theme');
+  if (fromUrl) { applyTheme(fromUrl); return; }
+
+  const saved = localStorage.getItem(THEME_KEY);
+  if (saved) applyTheme(saved);
+})();
+
+el.btnTheme.onclick = () => {
+  const isDark = matchMedia('(prefers-color-scheme: dark)').matches;
+  const current = document.documentElement.dataset.theme || (isDark ? 'dark' : 'light');
+  const next = current === 'dark' ? 'light' : 'dark';
+
+  applyTheme(next);
+  localStorage.setItem(THEME_KEY, next);
+};
+
+/* ==========================================================================
+   状态
+   ========================================================================== */
+const S = {
+  port: null,
+  writer: null,
+  reader: null,
+  connected: false,
+  reading: false,
+  pollTimer: null,
+  diagTimer: null,
+  logLines: 0,
+  // 遥测
+  t: { erpm: 0, iq: 0, id: 0, vq: 0, vbus: 0, temp: 0, hall: 0, theta: 0, state: '—' },
+  iqHist: [], idHist: [], rpmHist: [],
+  interpOn: true,
+  pending: null,            // 等待响应的请求（query 用）
+  wave: null,               // 最近一次抓的三相波形 {a,b,c}
+  speedMode: false,         // 是否处于转速闭环
+  rpmTarget: 3000,          // 转速环目标（来自 !SPD）
+};
+
+/* ==========================================================================
+   日志
+   ========================================================================== */
+function log(text, cls = 'sys') {
+  const div = document.createElement('div');
+  div.className = 'log-' + cls;
+  const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  div.textContent = `[${ts}] ${text}`;
+  el.logBox.appendChild(div);
+  el.logBox.scrollTop = el.logBox.scrollHeight;
+  if (++S.logLines > 400) {
+    el.logBox.removeChild(el.logBox.firstChild);
+    S.logLines--;
+  }
+  el.logCount.textContent = S.logLines;
+}
+
+el.btnClearLog.onclick = () => {
+  el.logBox.innerHTML = '';
+  S.logLines = 0;
+  el.logCount.textContent = '0';
+};
+
+/* ==========================================================================
+   串口
+   ========================================================================== */
+function setConn(state, text) {
+  el.connDot.className = 'dot ' + state;
+  el.connText.textContent = text;
+}
+
+async function connect() {
+  if (!('serial' in navigator)) {
+    log('当前浏览器不支持 Web Serial，请用 Chrome 或 Edge', 'err');
+    return;
+  }
+
+  try {
+    setConn('busy', '正在连接…');
+    const port = await navigator.serial.requestPort();
+
+    await port.open({
+      baudRate: CFG.baud,
+      dataBits: 8,
+      stopBits: 1,
+      parity: 'none',
+      bufferSize: 4096,
+    });
+
+    S.port = port;
+    S.writer = port.writable.getWriter();
+    S.connected = true;
+
+    setConn('on', '已连接');
+    el.btnConnect.textContent = '断开';
+    el.controlCard.classList.remove('off');
+    el.chartCard.classList.remove('off');
+
+    log(`串口已打开 ${CFG.baud} 8N1`, 'sys');
+    startReading();
+    startPolling();
+
+    await send('!PING');
+
+    /* 确认插值处于开启状态。
+     *
+     * 插值是转速从 2712 erpm 提升到 24193 erpm 的关键，应该默认开着。
+     * 只在连接时设一次 —— 不能放进轮询，否则会覆盖用户在命令行里
+     * 手动发的 !INTERP,0（那样就没法做对照测试了）。 */
+    await new Promise(r => setTimeout(r, 120));
+    await send('!INTERP,1');
+  } catch (e) {
+    setConn('err', '连接失败');
+    log('连接失败：' + e.message, 'err');
+  }
+}
+
+async function disconnect() {
+  stopPolling();
+  S.connected = false;
+
+  try {
+    if (S.reader) { await S.reader.cancel().catch(() => {}); S.reader = null; }
+  } catch (_) {}
+
+  try {
+    if (S.writer) { S.writer.releaseLock(); S.writer = null; }
+  } catch (_) {}
+
+  try {
+    if (S.port) { await S.port.close(); S.port = null; }
+  } catch (_) {}
+
+  setConn('', '未连接');
+  el.btnConnect.textContent = '连接';
+  el.controlCard.classList.add('off');
+  el.chartCard.classList.add('off');
+  log('串口已断开', 'sys');
+}
+
+el.btnConnect.onclick = async () => {
+  if (S.connected) await disconnect();
+  else await connect();
+};
+
+async function send(cmd) {
+  if (!S.connected || !S.writer) return;
+  try {
+    await S.writer.write(new TextEncoder().encode(cmd + '\r\n'));
+    log('→ ' + cmd, 'tx');
+  } catch (e) {
+    log('发送失败：' + e.message, 'err');
+  }
+}
+
+/* ---- 发命令并等响应 ----
+ *
+ * 波形抓取必须"问一句答一句"：代码要按顺序读 11 个块，
+ * 不能靠被动接收去猜哪一行属于哪个请求。
+ *
+ * 实现：把等待中的 resolver 存起来，handleLine 收到非遥测行时交给它。
+ * 遥测帧 $T 每 100ms 就来一条，必须排除掉，否则会立刻"抢答"。
+ *
+ * 超时返回 null：固件没响应时不至于把界面卡死。 */
+async function query(cmd, timeoutMs = 600) {
+  if (!S.connected) return null;
+
+  return new Promise(async (resolve) => {
+    const timer = setTimeout(() => {
+      S.pending = null;
+      resolve(null);
+    }, timeoutMs);
+
+    S.pending = (line) => {
+      clearTimeout(timer);
+      S.pending = null;
+      resolve(line);
+    };
+
+    await send(cmd);
+  });
+}
+
+/* 连续读取 */
+async function startReading() {
+  if (!S.port?.readable || S.reading) return;
+  S.reading = true;
+
+  const decoder = new TextDecoder();
+  let buf = '';
+
+  try {
+    while (S.port.readable && S.connected) {
+      S.reader = S.port.readable.getReader();
+      try {
+        while (true) {
+          const { value, done } = await S.reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, nl).replace(/\r$/, '').trim();
+            buf = buf.slice(nl + 1);
+            if (line) handleLine(line);
+          }
+          if (buf.length > 8192) buf = '';
+        }
+      } catch (e) {
+        if (S.connected) log('读取中断：' + e.message, 'err');
+        break;
+      } finally {
+        try { S.reader.releaseLock(); } catch (_) {}
+        S.reader = null;
+      }
+    }
+  } finally {
+    S.reading = false;
+  }
+}
+
+/* ==========================================================================
+   协议解析
+   ========================================================================== */
+function handleLine(line) {
+  /* $T 遥测帧（固件 comm.c 第 1042 行）：
+   *   $T,ms,ia,ib,ic,vbus,temp,hall,step,raw0,raw1,raw2,raw3
+   *    [0][1][2] [3] [4] [5]  [6]  [7] [8]  [9]  [10] [11] [12]
+   *
+   * ⚠️ hall 是 p[7]，不是 p[8]。之前写成 p[8] 读到的是 step 字段，
+   *    所以界面一直显示"霍尔 0/6"（step 无对应时落 0）。 */
+  if (line.startsWith('$T,')) {
+    const p = line.split(',');
+    if (p.length >= 8) {
+      S.t.vbus = parseFloat(p[5]) / 1000;
+      S.t.temp = parseFloat(p[6]) / 10;
+      S.t.hall = parseInt(p[7], 10) || 0;
+      renderTelemetry();
+    }
+    return;
+  }
+
+  /* 有查询在等响应 → 交给它（$T 遥测已经在上面 return 了，
+   * 所以不会抢答）。波形分块读取靠这个同步。 */
+  if (S.pending) {
+    S.pending(line);
+    return;
+  }
+
+  if (line.startsWith('#ERR')) {
+    log('← ' + line, 'err');
+    return;
+  }
+
+  if (line.startsWith('#OK')) {
+    log('← ' + line, 'rx');
+    parseOK(line);
+    return;
+  }
+
+  log('← ' + line, 'rx');
+}
+
+function parseOK(line) {
+  // !BLDC → #OK,BLDC,FOC,st=0,d=0,cm=0,ed=1017,er=2692,flt=0,hz=0
+  if (line.includes('BLDC')) {
+    const m = line.match(/,BLDC,(\w+)/);
+    if (m) S.t.state = m[1];
+
+    const er = line.match(/er=(-?\d+)/);
+    if (er) S.t.erpm = parseInt(er[1], 10);
+
+    const ed = line.match(/ed=(\d+)/);
+    if (ed) el.dEdges.textContent = ed[1];
+
+    const flt = line.match(/flt=(\d+)/);
+    if (flt) el.dFault.textContent = flt[1] === '0' ? '正常' : '有故障';
+
+    updateStateBadge();
+    return;
+  }
+
+  // !FM → #OK,FM,iq=4478,id=1695,ref=5000
+  if (line.includes('FM')) {
+    const iq = line.match(/iq=(-?\d+)/);
+    const id = line.match(/id=(-?\d+)/);
+    const ref = line.match(/ref=(-?\d+)/);
+    if (iq) S.t.iq = parseInt(iq[1], 10);
+    if (id) S.t.id = parseInt(id[1], 10);
+    if (ref) el.dRef.textContent = ref[1] + ' mA';
+    pushSample();
+    renderTelemetry();
+    return;
+  }
+
+  // !FI → #OK,FI,iq=..,id=..,ref=..,vq=..,vd=..
+  if (line.includes('FI')) {
+    const vq = line.match(/vq=(-?\d+)/);
+    if (vq) S.t.vq = parseInt(vq[1], 10) / 100;
+    return;
+  }
+
+  // !FTH → #OK,FTH,th=1234
+  if (line.includes('FTH')) {
+    const th = line.match(/th=(-?\d+)/);
+    if (th) S.t.theta = parseInt(th[1], 10) / 10;
+    return;
+  }
+
+  // !OMG → #OK,OMG,w=145000,valid=1
+  if (line.includes('OMG')) {
+    const w = line.match(/w=(-?\d+)/);
+    if (w) el.dOmega.textContent = parseInt(w[1], 10).toLocaleString() + ' °/s';
+    return;
+  }
+
+  // !INTERP → #OK,INTERP,1
+  if (line.includes('INTERP')) {
+    const v = line.match(/INTERP,(\d)/);
+    if (v) {
+      S.interpOn = v[1] === '1';
+      el.dInterp.textContent = S.interpOn ? '开（连续插值）' : '关（阶跃跟随）';
+    }
+    return;
+  }
+
+  // !SPD → #OK,SPD,mode=1,tgt=3000,now=2987
+  if (line.includes('SPD')) {
+    const mode = line.match(/mode=(\d)/);
+    const tgt  = line.match(/tgt=(-?\d+)/);
+    if (mode) S.speedMode = mode[1] === '1';
+    if (tgt) S.rpmTarget = parseInt(tgt[1], 10);
+    return;
+  }
+
+  // !DUTY3 → #OK,DUTY3,1258,2191,3749
+  if (line.includes('DUTY3')) {
+    const m = line.match(/,DUTY3,(\d+),(\d+),(\d+)/);
+    if (m) el.dDuty.textContent = `${m[1]} / ${m[2]} / ${m[3]}`;
+    return;
+  }
+}
+
+/* ==========================================================================
+   渲染
+   ========================================================================== */
+function updateStateBadge() {
+  const st = S.t.state;
+  const badge = el.stateBadge;
+
+  if (st === 'FOC') {
+    badge.className = 'badge run';
+    badge.textContent = 'FOC 运行中';
+  } else if (st === 'FAULT') {
+    badge.className = 'badge fault';
+    badge.textContent = '故障停机';
+  } else if (st === 'IDLE') {
+    badge.className = 'badge idle';
+    badge.textContent = '待机';
+  } else {
+    badge.className = 'badge idle';
+    badge.textContent = st;
+  }
+}
+
+function renderTelemetry() {
+  const t = S.t;
+
+  // 转速（电转速 → 机械转速），一律取整，避免出现 24,254.966 这种读数
+  const erpm = Math.round(t.erpm);
+  const rpm = Math.round(erpm / CFG.polePairs);
+
+  el.rpm.textContent = rpm.toLocaleString();
+  el.erpm.textContent = erpm.toLocaleString();
+  el.theta.textContent = Math.round(t.theta) + '°';
+
+  /* 目标转速对比：转速环的核心价值就是"给多少跑多少"，
+   * 所以把目标值和偏差直接摆在实测值旁边，一眼能看出跟随得好不好。 */
+  if (S.speedMode) {
+    const tgt = Math.round(S.rpmTarget);
+    const diff = rpm - tgt;
+
+    if (Math.abs(diff) <= Math.max(30, tgt * 0.02)) {
+      el.targetNote.innerHTML = `<span style="color:var(--green)">目标 ${tgt} ✓</span>`;
+    } else {
+      const sign = diff > 0 ? '+' : '';
+      el.targetNote.innerHTML =
+        `<span style="color:var(--label-2)">目标 ${tgt}</span>` +
+        `<span style="color:var(--orange)"> (${sign}${diff})</span>`;
+    }
+  } else {
+    el.targetNote.textContent = '';
+  }
+
+  // 电流
+  el.iq.innerHTML = (t.iq / 1000).toFixed(2) + '<span class="metric-unit">A</span>';
+  el.id.innerHTML = (t.id / 1000).toFixed(2) + '<span class="metric-unit">A</span>';
+
+  // 调制深度
+  el.vq.innerHTML = (t.vq || 0).toFixed(1) + '<span class="metric-unit">%</span>';
+
+  // 母线 / 温度
+  el.vbus.innerHTML = (t.vbus || 0).toFixed(1) + '<span class="metric-unit">V</span>';
+  el.temp.innerHTML = (t.temp || 0).toFixed(1) + '<span class="metric-unit">℃</span>';
+
+  // 霍尔：固件上报的是原始码 0~7，按 hal_hall.c 的 s_hall_to_step[] 换算：
+  //   raw:  0  1  2  3  4  5  6  7
+  //   step: 0  5  3  4  1  6  2  0
+  // （之前这里的表和固件不一致，导致显示错位）
+  const HALL_TO_STEP = [0, 5, 3, 4, 1, 6, 2, 0];
+  const hallStep = HALL_TO_STEP[t.hall] ?? 0;
+  el.hall.innerHTML = hallStep + '<span class="metric-unit">/6</span>';
+
+  // 曲线读数
+  el.chartIqNow.textContent = `q ${(t.iq / 1000).toFixed(2)}A · d ${(t.id / 1000).toFixed(2)}A`;
+  el.chartRpmNow.textContent = rpm.toLocaleString() + ' rpm';
+}
+
+function pushSample() {
+  const t = S.t;
+  S.iqHist.push(t.iq / 1000);
+  S.idHist.push(t.id / 1000);
+  S.rpmHist.push(t.erpm / CFG.polePairs);
+
+  for (const h of [S.iqHist, S.idHist, S.rpmHist]) {
+    if (h.length > CFG.chartPoints) h.shift();
+  }
+  drawCharts();
+}
+
+/* ==========================================================================
+   曲线绘制
+   ========================================================================== */
+function setupCanvas(cv) {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = cv.getBoundingClientRect();
+  cv.width = Math.round(rect.width * dpr);
+  cv.height = Math.round(rect.height * dpr);
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w: rect.width, h: rect.height };
+}
+
+function cssVar(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+function drawSeries(cv, series) {
+  const { ctx, w, h } = setupCanvas(cv);
+  const pad = 3;
+
+  // 找出所有序列的极值
+  let lo = Infinity, hi = -Infinity;
+  for (const s of series) {
+    for (const v of s.data) {
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+  }
+  if (!isFinite(lo)) return;
+  if (hi - lo < 1e-6) { hi = lo + 1; lo -= 1; }
+
+  // 两侧留 12% 余量，曲线不贴边
+  const span = hi - lo;
+  lo -= span * 0.12;
+  hi += span * 0.12;
+
+  const n = CFG.chartPoints;
+  const xOf = (i) => pad + (i / (n - 1)) * (w - pad * 2);
+  const yOf = (v) => h - pad - ((v - lo) / (hi - lo)) * (h - pad * 2);
+
+  // 零线（如果有跨越 0）
+  if (lo < 0 && hi > 0) {
+    ctx.strokeStyle = cssVar('--separator');
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, yOf(0));
+    ctx.lineTo(w, yOf(0));
+    ctx.stroke();
+  }
+
+  for (const s of series) {
+    if (s.data.length < 2) continue;
+
+    // 面积渐变
+    const grad = ctx.createLinearGradient(0, pad, 0, h - pad);
+    grad.addColorStop(0, s.color + '33');
+    grad.addColorStop(1, s.color + '00');
+
+    ctx.beginPath();
+    const offset = n - s.data.length;
+    s.data.forEach((v, i) => {
+      const x = xOf(offset + i), y = yOf(v);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.lineTo(xOf(n - 1), h);
+    ctx.lineTo(xOf(offset), h);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // 线条
+    ctx.beginPath();
+    s.data.forEach((v, i) => {
+      const x = xOf(offset + i), y = yOf(v);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 1.8;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.stroke();
+  }
+}
+
+function drawCharts() {
+  drawSeries(el.chartCurrent, [
+    { data: S.iqHist, color: cssVar('--tint') },
+    { data: S.idHist, color: cssVar('--orange') },
+  ]);
+  drawSeries(el.chartSpeed, [
+    { data: S.rpmHist, color: cssVar('--green') },
+  ]);
+}
+
+/* ==========================================================================
+   三相电流波形（示波器）
+   ========================================================================== */
+
+/* 画三相正弦波。
+ *
+ * 和上面的滚动曲线不同：这里是"一段固定长度的波形"，横轴是采样点，
+ * 所以不用滚动窗口，直接按点数均分整个宽度。 */
+function drawWave() {
+  const { ctx, w, h } = setupCanvas(el.chartWave);
+  const pad = 6;
+  const W = S.wave;
+
+  ctx.clearRect(0, 0, w, h);
+
+  if (!W || !W.a || W.a.length < 2) {
+    ctx.fillStyle = cssVar('--label-3');
+    ctx.font = '12px -apple-system, "Segoe UI", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('点「抓取波形」取一段三相电流', w / 2, h / 2);
+    return;
+  }
+
+  const n = W.a.length;
+
+  /* 纵轴量程：取三相最大绝对值，留 15% 余量。
+   * 三相平衡时三条曲线共用同一个量程，才能直观比较幅度是否一致。 */
+  let peak = 0;
+  for (const arr of [W.a, W.b, W.c]) {
+    for (const v of arr) {
+      const m = Math.abs(v);
+      if (m > peak) peak = m;
+    }
+  }
+  if (peak < 50) peak = 50;
+  const hi = peak * 1.15;
+
+  const xOf = (i) => pad + (i / (n - 1)) * (w - pad * 2);
+  const yOf = (v) => h / 2 - (v / hi) * (h / 2 - pad);
+
+  /* 零线 + 刻度线（±50% 处） */
+  ctx.strokeStyle = cssVar('--separator');
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, h / 2);
+  ctx.lineTo(w, h / 2);
+  ctx.stroke();
+
+  ctx.setLineDash([2, 4]);
+  ctx.globalAlpha = 0.5;
+  for (const frac of [-0.5, 0.5]) {
+    ctx.beginPath();
+    ctx.moveTo(0, yOf(hi * frac));
+    ctx.lineTo(w, yOf(hi * frac));
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  ctx.globalAlpha = 1;
+
+  /* 三条曲线 */
+  const colors = [cssVar('--red'), cssVar('--green'), cssVar('--tint')];
+  const series = [W.a, W.b, W.c];
+
+  for (let k = 0; k < 3; k++) {
+    const data = series[k];
+    ctx.beginPath();
+    for (let i = 0; i < data.length; i++) {
+      const x = xOf(i), y = yOf(data[i]);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = colors[k];
+    ctx.lineWidth = 1.6;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.stroke();
+  }
+
+  /* 峰值标注 */
+  el.wavePeak.textContent = `峰值 ${(peak / 1000).toFixed(2)} A`;
+}
+
+el.btnWave.onclick = async () => {
+  /* 演示模式：本地造一段三相正弦，用来验证绘制和量程
+   * （和真实数据同格式：mA、25kHz、256 点）*/
+  if (S.demoMode) {
+    const A = [], B = [], C = [];
+    const N = 256;
+    /* 1500rpm × 7 对极 = 10500 erpm → 175Hz 电频率
+     * 10.24ms 内约 1.8 个电周期 */
+    const cycles = 1.8;
+    for (let i = 0; i < N; i++) {
+      const th = (i / N) * cycles * Math.PI * 2;
+      /* 加一点三次谐波和噪声，接近真实的空心杯/内转子波形 */
+      const base = 4200;
+      A.push(Math.round(base * Math.sin(th) + 120 * Math.sin(3 * th) + (Math.random() - 0.5) * 90));
+      B.push(Math.round(base * Math.sin(th - 2.0944) + 120 * Math.sin(3 * (th - 2.0944)) + (Math.random() - 0.5) * 90));
+      /* C 相用基尔霍夫算，保证三相和恒为 0（和固件一致）*/
+      C.push(-(A[A.length - 1] + B[B.length - 1]));
+    }
+    S.wave = { a: A, b: B, c: C };
+    drawWave();
+    el.waveInfo.textContent = `${N} 点 · 10.24 ms · 三相和最大 0.00 A（演示数据）`;
+    return;
+  }
+
+  if (!S.connected) return;
+
+  el.btnWave.disabled = true;
+  el.btnWave.textContent = '抓取中…';
+
+  try {
+    /* 1. 让固件开始记录（25kHz × 256 点 = 10.24ms）*/
+    const r1 = await query('!WAVE');
+    if (!r1 || !r1.startsWith('#OK')) {
+      el.waveInfo.textContent = '固件不支持波形记录';
+      return;
+    }
+
+    /* 2. 等记录完成。10.24ms 的数据，留 60ms 余量（含串口往返）*/
+    await new Promise(r => setTimeout(r, 60));
+
+    /* 3. 查总点数 */
+    const rl = await query('!WLEN');
+    let total = 0;
+    const m = rl && rl.match(/len=(\d+)/);
+    if (m) total = parseInt(m[1], 10);
+
+    if (!total) {
+      el.waveInfo.textContent = '没取到数据（电机在转吗？）';
+      return;
+    }
+
+    /* 4. 分块读取。每块 24 点，最多 11 块够 256 点 */
+    const A = [], B = [], C = [];
+    const blocks = Math.ceil(total / 24);
+
+    for (let blk = 0; blk < blocks && blk < 16; blk++) {
+      const line = await query(`!WB,${blk}`);
+      if (!line || !line.startsWith('#WB')) break;
+
+      const p = line.split(',');
+      /* p[0]=#WB  p[1]=块号  之后每 3 个一组 */
+      for (let i = 2; i + 2 < p.length; i += 3) {
+        A.push(parseInt(p[i], 10) || 0);
+        B.push(parseInt(p[i + 1], 10) || 0);
+        C.push(parseInt(p[i + 2], 10) || 0);
+      }
+    }
+
+    if (A.length < 2) {
+      el.waveInfo.textContent = '数据不足';
+      return;
+    }
+
+    /* 5. 三相平衡检查：理论上 ia+ib+ic 恒为 0。
+     *    这个和值能直接反映采样是否对称、有没有断相。 */
+    let sumMax = 0;
+    for (let i = 0; i < A.length; i++) {
+      const s = Math.abs(A[i] + B[i] + C[i]);
+      if (s > sumMax) sumMax = s;
+    }
+
+    S.wave = { a: A, b: B, c: C };
+    drawWave();
+
+    const ms = (A.length * 0.04).toFixed(2);
+    el.waveInfo.textContent =
+      `${A.length} 点 · ${ms} ms · 三相和最大 ${(sumMax / 1000).toFixed(2)} A`;
+
+    log(`← 波形 ${A.length} 点，三相和最大 ${sumMax} mA`, 'rx');
+  } finally {
+    el.btnWave.disabled = false;
+    el.btnWave.textContent = '抓取波形';
+  }
+};
+
+/* ==========================================================================
+   控制
+   ========================================================================== */
+el.iqSlider.oninput = () => {
+  const v = parseInt(el.iqSlider.value, 10);
+  el.iqTarget.textContent = v.toLocaleString();
+  const pct = ((v - CFG.rpmMin) / (CFG.rpmMax - CFG.rpmMin)) * 100;
+  el.iqSlider.style.setProperty('--fill', pct + '%');
+};
+el.iqSlider.oninput();
+
+el.btnStart.onclick = async () => {
+  const rpm = parseInt(el.iqSlider.value, 10);
+  el.btnStart.disabled = true;
+  el.btnStart.textContent = '启动中…';
+
+  /* 固件在零点无效时会自动补一次校准（约 200ms），
+   * 所以这里不需要用户先手动点【零点校准】。 */
+  await send(`!START,${rpm}`);
+
+  /* 实测启动到 90% 目标：800rpm 约 0.8 秒，3000rpm 约 1.6 秒。
+   * 留 2.6 秒余量（含可能的启动自恢复重试）。 */
+  setTimeout(() => {
+    el.btnStart.disabled = false;
+    el.btnStart.textContent = '启动';
+  }, 2600);
+};
+
+el.btnStop.onclick = async () => {
+  await send('!DIS');
+};
+
+el.btnCal.onclick = async () => {
+  el.btnCal.disabled = true;
+  el.btnCal.textContent = '校准中…';
+  await send('!CALZERO');
+  setTimeout(() => {
+    el.btnCal.disabled = false;
+    el.btnCal.textContent = '零点校准';
+  }, 2600);
+};
+
+el.btnSend.onclick = async () => {
+  const cmd = el.cmdInput.value.trim();
+  if (!cmd) return;
+  await send(cmd);
+  el.cmdInput.value = '';
+};
+
+el.cmdInput.onkeydown = (e) => {
+  if (e.key === 'Enter') el.btnSend.click();
+};
+
+/* ==========================================================================
+   演示模式 —— URL 加 ?demo=1 启动
+   ==========================================================================
+   用途：
+     1. 没有板子在手边时也能看到界面正常工作的样子
+     2. 改完 UI 后验证曲线、数字、状态徽章是否正确刷新
+     3. 给人演示
+
+   它在本地伪造一份遥测序列，不碰串口。 */
+const DEMO = new URLSearchParams(location.search).get('demo') === '1';
+
+function startDemo() {
+  S.demoMode = true;
+  setConn('on', '演示模式');
+  el.controlCard.classList.remove('off');
+  el.chartCard.classList.remove('off');
+  log('演示模式：数据为本地模拟，未连接真实硬件', 'sys');
+
+  S.t.state = 'FOC';
+  S.t.vbus = 23.9;
+  S.t.temp = 28.5;
+  S.t.hall = 3;
+  S.t.vq = 28.4;
+  S.t.theta = 120;
+
+  /* 让界面上"目标 rpm"的对比也能显示出来 */
+  S.speedMode = true;
+
+  /* 演示模式自动抓一次波形，打开页面就能看到效果 */
+  setTimeout(() => { el.btnWave.click(); }, 600);
+
+  let phase = 0;
+
+  setInterval(() => {
+    phase += 0.16;
+
+    // 目标转速跟随滑条，便于演示"改目标 → 实际跟随"
+    const targetRpm = parseInt(el.iqSlider.value, 10) || 3000;
+    S.rpmTarget = targetRpm;
+
+    // 实际转速带一点跟随延迟和波动，看起来像真的闭环
+    const rpm = targetRpm + Math.sin(phase * 0.9) * 28;
+    const iq = 1400 + targetRpm * 1.05 + Math.sin(phase * 2.3) * 260;
+    const id = Math.sin(phase * 1.7) * 160;
+
+    S.t.erpm = rpm * CFG.polePairs;
+    S.t.iq = iq;
+    S.t.id = id;
+    S.t.theta = (phase * 77) % 360;
+    S.t.temp = 28.5 + phase * 0.09;
+    S.t.hall = [5, 1, 3, 2, 6, 4][Math.floor(phase * 2) % 6];
+    S.t.vq = 27 + Math.sin(phase * 1.1) * 1.6;
+
+    el.dOmega.textContent = Math.round(S.t.erpm * 6).toLocaleString() + ' °/s';
+    el.dRef.textContent = Math.round(iq) + ' mA';
+    el.dEdges.textContent = Math.round(phase * 420).toString();
+    el.dInterp.textContent = '开（连续插值）';
+    el.dDuty.textContent = '3120 / 2280 / 1980';
+    el.dFault.textContent = '正常';
+
+    updateStateBadge();
+    pushSample();
+    renderTelemetry();
+  }, 200);
+}
+
+/* ==========================================================================
+   轮询
+   ========================================================================== */
+function startPolling() {
+  stopPolling();
+
+  /* 主轮询：状态 + 电流 + 角度（5Hz） */
+  S.pollTimer = setInterval(async () => {
+    if (!S.connected) return;
+    await send('!BLDC');
+    await new Promise(r => setTimeout(r, 25));
+    await send('!FM');
+    await new Promise(r => setTimeout(r, 25));
+    await send('!FI');
+    await new Promise(r => setTimeout(r, 25));
+    await send('!FTH');
+  }, CFG.pollMs);
+
+  /* 诊断轮询：角速度 + 转速环状态（0.5Hz）
+   *
+   * ⚠️ 这个定时器也必须存起来并在 stopPolling 里清掉。
+   *    之前只清了主轮询，断连再连会累积多个诊断定时器，
+   *    开三次就是三条命令流同时轰炸串口 —— 表现为数据错乱、界面卡顿。 */
+  S.diagTimer = setInterval(async () => {
+    if (!S.connected) return;
+    await send('!OMG');
+    await new Promise(r => setTimeout(r, 25));
+    await send('!SPD');
+    await new Promise(r => setTimeout(r, 25));
+    await send('!DUTY3');
+  }, 2000);
+}
+
+function stopPolling() {
+  if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; }
+  if (S.diagTimer) { clearInterval(S.diagTimer); S.diagTimer = null; }
+}
+
+/* ==========================================================================
+   窗口尺寸变化时重绘曲线
+   ========================================================================== */
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(drawCharts, 120);
+});
+
+/* 初始画一次空坐标系 */
+drawCharts();
+
+/* 启动演示模式（如果 URL 带 ?demo=1） */
+if (DEMO) {
+  startDemo();
+} else {
+  log('等待连接。请点右上角【连接】并选择串口设备。', 'sys');
+  log('没有硬件时可加 ?demo=1 查看演示。', 'sys');
+}
+
+/* ==========================================================================
+   溢出检测（?debug=overflow）
+   ==========================================================================
+   横向溢出很难靠看截图定位 —— 只看到"右边被切掉了"，不知道是哪个元素撑的。
+   这里把所有超出视口宽度的元素列出来并描红，一眼就能看出元凶。 */
+if (new URLSearchParams(location.search).get('debug') === 'overflow') {
+  setTimeout(() => {
+    const vw = document.documentElement.clientWidth;
+    const bad = [];
+    document.querySelectorAll('*').forEach((node) => {
+      const r = node.getBoundingClientRect();
+      if (r.width > 0 && (r.right > vw + 0.5 || r.left < -0.5)) {
+        bad.push({
+          tag: node.tagName.toLowerCase(),
+          cls: node.className && typeof node.className === 'string' ? '.' + node.className.split(' ')[0] : '',
+          left: Math.round(r.left),
+          right: Math.round(r.right),
+          w: Math.round(r.width),
+        });
+        node.style.outline = '2px solid #ff383c';
+        node.style.outlineOffset = '-1px';
+      }
+    });
+
+    const box = document.createElement('div');
+    box.style.cssText = `position:fixed;left:8px;right:8px;bottom:8px;z-index:9999;
+      background:#1c1c1e;color:#fff;font:12px/1.6 monospace;padding:12px;
+      border-radius:10px;max-height:44vh;overflow:auto;`;
+    box.textContent = `视口 ${vw}px，溢出元素 ${bad.length} 个\n` +
+      bad.map(b => `${b.tag}${b.cls}  left=${b.left} right=${b.right} w=${b.w}`).join('\n');
+    document.body.appendChild(box);
+  }, 600);
+}
+</script>
+</body>
+</html>
