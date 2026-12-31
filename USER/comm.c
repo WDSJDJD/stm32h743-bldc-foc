@@ -867,11 +867,14 @@ static void comm_handle_line(const char *cmd)
 
         pos = snprintf(s_tx, sizeof(s_tx), "#OK,HDTG");
 
+        /* 输出格式 ",step:dt" 配对，方便上位机按扇区归类 */
         for (i = 0U; i < n; i++)
         {
             pos += snprintf(&s_tx[pos], sizeof(s_tx) - (size_t)pos,
-                            ",%u", (unsigned)bldc_hall_dt_get(i));
-            if (pos >= (int)sizeof(s_tx) - 12)
+                            ",%u:%u",
+                            (unsigned)bldc_hall_dt_step_get(i),
+                            (unsigned)bldc_hall_dt_get(i));
+            if (pos >= (int)sizeof(s_tx) - 14)
             {
                 break;
             }

@@ -275,6 +275,7 @@ bool     bldc_hall_dt_start(void);
 bool     bldc_hall_dt_busy(void);
 uint8_t  bldc_hall_dt_len(void);
 uint16_t bldc_hall_dt_get(uint8_t idx);
+uint8_t  bldc_hall_dt_step_get(uint8_t idx);   /* 该间隔对应的扇区号 1~6 */
 float bldc_sine_get_freq(void);
 float bldc_sine_get_tgt(void);
 float bldc_sine_get_amp(void);
