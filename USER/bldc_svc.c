@@ -251,6 +251,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 }
 static volatile uint8_t  s_hall_last_sample;/* 上一次采到的霍尔步 */
 static volatile int32_t  s_erpm;
+static volatile uint32_t s_erpm_valid_ms;   /* 上次算出有效 erpm 的时刻 */
 
 /* ---- 霍尔去抖 ----
  *
@@ -2818,10 +2819,24 @@ void bldc_hall_tick_10k(void)
             (s_ep_period_us <= HALL_PERIOD_MAX_US))
         {
             s_erpm = (int32_t)(60000000UL / s_ep_period_us);
+            s_erpm_valid_ms = bsp_time_ms();
         }
         else
         {
-            s_erpm = 0;         /* 周期不合理：不沿用旧值，直接清零 */
+            /* ⚠️ 不要立刻清零 —— 保持上一个有效值，超过 30ms 才真清零。
+             *
+             *   实测问题：高速时如果有毛刺，或者 6 个间隔都接近下限
+             *   150µs（凑起来还不到 1120µs），这里就会算出"周期不合理"。
+             *   原来直接 s_erpm = 0，转速环看到转速 0 → 猛给电流 →
+             *   下一拍又恢复正常 → 电流来回跳，听感就是"一顿一顿"。
+             *
+             *   真实情况是"这一拍测不准"，不是"电机停了"。
+             *   保持旧值直到 30ms 都测不到（那时才是真的停了，
+             *   30ms 对应约 330rpm 以下的一圈时间）。 */
+            if ((bsp_time_ms() - s_erpm_valid_ms) > 30U)
+            {
+                s_erpm = 0;
+            }
         }
     }
 }
@@ -3744,22 +3759,58 @@ static void bldc_start_tick(void)
      *   500rpm 时 57ms 就降，结果电流一降到 1900mA 转子立刻停住 ——
      *   1900 突破不了静摩擦（实测要 6000）。所以太早也不行。
      *
-     * 结论：开环阶段就老老实实给 6000mA，等切闭环后由转速环接管。 */
-    if ((edges >= 6U) && (s_start_iq_tgt > SPEED_IQ_RUN_MIN))
+     * 最终方案：**按"转速是否已接近目标"来决定降流时机**，不用固定的边沿数。
+     *
+     *   固定的边沿数（1/2/6）都不行，因为"转起来需要多久"随
+     *   电机温度、静摩擦、目标转速变化：
+     *     · 冷电机静摩擦大，要推更久；
+     *     · 热机 5200mA 一推就冲到 615（超调 23%）；
+     *     · 500rpm 目标很快就接近，3000rpm 目标则要推很久。
+     *
+     *   改成：转速爬到目标的 70% 才降电流。
+     *     · 500rpm  → 350rpm 时降，此时已接近目标，降到 1900 刚好够维持
+     *     · 3000rpm → 2100rpm 时降，此时需求约 2700，不会卸过头
+     *   这样无论冷热、无论目标高低，降流时机都自动合适。
+     *
+     *   边沿数 >= 6 作为兜底（转速读数还没建立时的保险）。 */
     {
-        /* 按目标转速估"维持这个转速大概要多少电流"，用前馈公式。
-         * 这样 500rpm 目标就给它 1900mA 左右，而不是一刀切 2600。 */
-        float rpm_goal = (s_speed_rpm_tgt > 100.0f) ? s_speed_rpm_tgt : 1000.0f;
-        float run_iq   = SPEED_FF_OFFSET_MA + (rpm_goal * SPEED_FF_MA_PER_RPM);
+        float rpm_now2  = (float)bldc_erpm() / BLDC_POLE_PAIRS;
+        float near_goal = (s_speed_rpm_tgt > 100.0f)
+                        ? (s_speed_rpm_tgt * 0.70f)
+                        : 350.0f;
 
-        /* 低速时前馈公式偏低（摩擦占比大），给个下限；
-         * 高速时前馈可能偏大，给个上限。 */
-        if (run_iq < SPEED_IQ_RUN_MIN) { run_iq = SPEED_IQ_RUN_MIN; }
-        if (run_iq > SPEED_IQ_RUN_MAX) { run_iq = SPEED_IQ_RUN_MAX; }
-
-        if (s_start_iq_tgt > run_iq)
+        /* ---- 抢救：降流之后转速又掉下去，说明降早了 ---- 
+         *
+         *   静摩擦是硬门槛：低于某个电流转子根本不动（本机约 4500mA）。
+         *   所以"降到维持电流"这件事一旦降早，转子会直接停住，
+         *   而维持电流（1900mA）又拖不动它 —— 从此再也起不来。
+         *
+         *   这在实际使用中表现为"按了启动电机不转"，很难受。
+         *
+         *   所以只要发现转速掉到目标 40% 以下、且已经降过流，
+         *   就把电流重新给回起步值。冷电机、热电机都能自己适配。 */
+        if ((s_start_iq_tgt < SPEED_IQ_STARTUP) && (rpm_now2 < (near_goal * 0.57f)))
         {
-            s_start_iq_tgt = run_iq;
+            s_start_iq_tgt = SPEED_IQ_STARTUP;
+        }
+
+        if (((edges >= 6U) || (rpm_now2 >= near_goal)) &&
+            (s_start_iq_tgt > SPEED_IQ_RUN_MIN))
+        {
+            /* 按目标转速估"维持这个转速大概要多少电流"，用前馈公式。
+             * 这样 500rpm 目标就给它 1900mA 左右，而不是一刀切 2600。 */
+            float rpm_goal = (s_speed_rpm_tgt > 100.0f) ? s_speed_rpm_tgt : 1000.0f;
+            float run_iq   = SPEED_FF_OFFSET_MA + (rpm_goal * SPEED_FF_MA_PER_RPM);
+
+            /* 低速时前馈公式偏低（摩擦占比大），给个下限；
+             * 高速时前馈可能偏大，给个上限。 */
+            if (run_iq < SPEED_IQ_RUN_MIN) { run_iq = SPEED_IQ_RUN_MIN; }
+            if (run_iq > SPEED_IQ_RUN_MAX) { run_iq = SPEED_IQ_RUN_MAX; }
+
+            if (s_start_iq_tgt > run_iq)
+            {
+                s_start_iq_tgt = run_iq;
+            }
         }
     }
 
