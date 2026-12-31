@@ -357,4 +357,29 @@ int32_t bldc_fault_code(void);
 int32_t bldc_fault_ipeak(void);
 int32_t bldc_fault_rpm(void);
 
+/* ---- 参数持久化 ----
+ * 标定表、角度偏移、PI 参数存进 Flash（Bank2 Sector 7），上电自动加载。
+ * ⚠️ !SAVE 前必须停机（擦 Flash 会让 25kHz 中断取指停顿）。 */
+void bldc_param_init(void);
+bool bldc_param_save(void);
+void bldc_param_reset_default(void);
+bool bldc_param_stored(void);
+
+/* ---- 一键自动标定（霍尔扇区宽度）----
+ * !AUTOCAL[,rpm] 启动，状态机跑在 1ms 节拍里。
+ * 标定完不会自动保存，需要再发 !SAVE。 */
+bool        bldc_autocal_start(float rpm);
+void        bldc_autocal_abort(void);
+void        bldc_autocal_tick(void);
+const char *bldc_autocal_state_str(void);
+uint16_t    bldc_autocal_progress(void);
+
+/* ---- 故障自动恢复 ----
+ * 只对可恢复故障（瞬时过流/堵转）重试，过温/欠压/DRV硬件故障不重试。
+ * 默认关闭，用 !ARESET,1 开启。 */
+void    bldc_areset_enable(bool on);
+bool    bldc_areset_enabled(void);
+uint8_t bldc_areset_tries(void);
+void    bldc_areset_tick(void);
+
 #endif /* __BLDC_SVC_H */

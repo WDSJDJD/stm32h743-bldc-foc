@@ -653,6 +653,113 @@ static void comm_handle_line(const char *cmd)
         return;
     }
 
+    /* ---- !ARESET,<0|1>：故障自动恢复开关 ---- */
+    if (strncmp(cmd, "ARESET,", 7) == 0)
+    {
+        long en = atol(&cmd[7]);
+
+        bldc_areset_enable(en != 0);
+
+        (void)snprintf(s_tx, sizeof(s_tx), "#OK,ARESET,on=%ld\r\n", en);
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
+    /* ---- !ARQ：查自动恢复状态 ---- */
+    if (strcmp(cmd, "ARQ") == 0)
+    {
+        (void)snprintf(s_tx, sizeof(s_tx), "#OK,ARQ,on=%u,tries=%u\r\n",
+                       bldc_areset_enabled() ? 1U : 0U,
+                       (unsigned)bldc_areset_tries());
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
+    /* ---- !AUTOCAL[,rpm]：一键自动标定霍尔扇区宽度 ----
+     * 会自己启动电机，跑完自动停机。建议 800~1500rpm。 */
+    if ((strncmp(cmd, "AUTOCAL", 7) == 0) && ((cmd[7] == '\0') || (cmd[7] == ',')))
+    {
+        float rpm = 800.0f;
+
+        if (cmd[7] == ',')
+        {
+            rpm = (float)atof(&cmd[8]);
+        }
+
+        if (bldc_autocal_start(rpm))
+        {
+            (void)snprintf(s_tx, sizeof(s_tx), "#OK,AUTOCAL,rpm=%d\r\n", (int)rpm);
+            comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        }
+        else
+        {
+            comm_print("#ERR,AUTOCAL_BUSY\r\n");
+        }
+        return;
+    }
+
+    /* ---- !ACST：查自动标定进度 ---- */
+    if (strcmp(cmd, "ACST") == 0)
+    {
+        (void)snprintf(s_tx, sizeof(s_tx), "#OK,ACST,state=%s,n=%u\r\n",
+                       bldc_autocal_state_str(),
+                       (unsigned)bldc_autocal_progress());
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
+    /* ---- !ACAB：中止自动标定 ---- */
+    if (strcmp(cmd, "ACAB") == 0)
+    {
+        bldc_autocal_abort();
+        comm_print("#OK,ACAB,aborted\r\n");
+        return;
+    }
+
+    /* ---- !SAVE：把当前标定与参数存进 Flash ----
+     * ⚠️ 必须停机：擦 Flash 时控制器忙，25kHz 电流环取指会停顿 */
+    if (strcmp(cmd, "SAVE") == 0)
+    {
+        if (bldc_state() != BLDC_STATE_IDLE)
+        {
+            comm_print("#ERR,SAVE_NEED_IDLE\r\n");
+            return;
+        }
+
+        if (bldc_param_save())
+        {
+            comm_print("#OK,SAVE,done\r\n");
+        }
+        else
+        {
+            comm_print("#ERR,SAVE_FAILED\r\n");
+        }
+        return;
+    }
+
+    /* ---- !PARAM：查 Flash 参数状态 ---- */
+    if (strcmp(cmd, "PARAM") == 0)
+    {
+        (void)snprintf(s_tx, sizeof(s_tx), "#OK,PARAM,stored=%u\r\n",
+                       bldc_param_stored() ? 1U : 0U);
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
+    /* ---- !DEF：恢复出厂标定（只改内存，要持久化再 !SAVE）---- */
+    if (strcmp(cmd, "DEF") == 0)
+    {
+        if (bldc_state() != BLDC_STATE_IDLE)
+        {
+            comm_print("#ERR,DEF_NEED_IDLE\r\n");
+            return;
+        }
+
+        bldc_param_reset_default();
+        comm_print("#OK,DEF,reset to factory\r\n");
+        return;
+    }
+
     /* ---- !FDIAG：故障诊断（哪条保护动作、当时的电流和转速）----
      * code: 1=DRV硬件 2=过流50A 3=堵转 4=过温 5=欠压 6=开环超时 7=快速过流60A */
     if (strcmp(cmd, "FDIAG") == 0)

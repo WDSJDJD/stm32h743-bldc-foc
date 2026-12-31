@@ -466,6 +466,11 @@
               <FilePath>../USER/bldc_svc.c</FilePath>
             </File>
             <File>
+              <FileName>param.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../USER/param.c</FilePath>
+            </File>
+            <File>
               <FileName>foc.c</FileName>
               <FileType>1</FileType>
               <FilePath>../USER/foc.c</FilePath>

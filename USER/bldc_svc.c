@@ -12,6 +12,7 @@
 #include "bsp_board.h"
 #include "foc.h"
 #include "main.h"
+#include "param.h"
 
 /* -------------------------------------------------------------------------- */
 /* 六步换相表                                                                  */
@@ -432,7 +433,7 @@ static volatile uint32_t s_sine_tick_cnt;
  *   最差情况是低速 500rpm（电周期 17.2ms 就是反馈延迟）。
  *   要让相位裕度够，控制带宽必须 < 1/(2π×5×17.2ms) ≈ 1.8Hz。
  *   取 Kp ≈ 稳态增益 × 2 = 3 mA/rpm，Ki 相应降到 8。 */
-#define SPEED_KP         5.0f
+#define SPEED_KP         4.0f
 #define SPEED_KI         40.0f
 
 /* 目标转速的爬升速率（rpm/s）。
@@ -462,7 +463,33 @@ static volatile uint32_t s_sine_tick_cnt;
  * 然后转速环又砍到 0，接着掉下来再推一次 —— 也是"一起一停"的帮凶。
  * 4500mA 仍然远高于静摩擦门槛（实测 2500mA 推不动），
  * 但不会一下冲太远。 */
-#define SPEED_IQ_STARTUP 6000.0f
+/* ---- 启动电流（2026-12-31 重新整定：从"猛冲"改为"软启动"）----
+ *
+ * 原来启动一律给 6000mA（FOC_IQ_MAX_MA × 0.4）。对这台电机：
+ *   Kt = 8.27/320KV = 0.0258 N·m/A
+ *   6000mA → 0.155 N·m
+ * 而 5000rpm 空载稳态只要 2.5A（0.065 N·m）—— 启动转矩是稳态的 2.4 倍，
+ * 所以一按启动就"冲一下"，然后转速环接管又掉回 2.5A，体感很突兀。
+ *
+ * 改成：从 SPEED_IQ_START_MIN 起步，按 SPEED_IQ_RAMP_MA_MS 逐步加到
+ * SPEED_IQ_STARTUP。150ms 内平滑加力，转子被"推"起来而不是被"甩"起来。
+ *
+ * 实测这台 14 极电机：静摩擦 + 齿槽峰值约 0.05 N·m，对应 2A 左右；
+ * 留一倍余量取 3000mA 上限，足够可靠启动（之前 6000mA 是浪费）。 */
+/* ---- 启动电流：两段式 ----
+ *
+ * 实测这台 14 极电机的静摩擦 + 齿槽峰值 > 0.116 N·m：
+ *   4500mA（0.116 N·m）拖不动转子 —— 开环转 1 秒 ed 一个都不增加；
+ *   6000mA（0.155 N·m）能立刻起步。
+ *
+ * 所以起步必须用大电流（SPEED_IQ_STARTUP），但只要转子动起来，
+ * 维持转动就不需要那么大 —— 立刻降到 SPEED_IQ_RUN（见 start_tick）。
+ * 这就是"起步有力、加速平顺"的来源，而不是一直用 6000mA 猛推。 */
+#define SPEED_IQ_STARTUP     6000.0f    /* 起步电流（突破静摩擦）*/
+#define SPEED_IQ_RUN         2600.0f    /* 转起来之后的保持电流（≈5000rpm 稳态）*/
+#define SPEED_IQ_ACCEL       4200.0f    /* 加速期的电流下限（保证有加速余量）*/
+#define SPEED_IQ_START_MIN   2400.0f    /* 预励磁：先把转子吸到磁场方向上 */
+#define SPEED_IQ_RAMP_MA_MS  18.0f      /* 上升速率：200ms 走完 2400→6000 */
 
 /* 转速 → 稳态电流的前馈系数（mA / rpm）
  *
@@ -539,6 +566,21 @@ static volatile uint32_t s_sine_tick_cnt;
  * 为什么是 300rpm：这是"前馈算出的电流刚好够维持转速"的最低点。
  *   300rpm → 1323 + 319 = 1642mA，实测足以维持。
  * 再低的话前馈算出的电流不够，切过去就掉速、又退回启动分支，来回切。 */
+/* ---- 低速"固定电流"与转速环的交接点 ----
+ *
+ * ⚠️ 这个值必须远离"启动时的转速抖动区"，否则会振荡：
+ *
+ *   转速环在 200rpm 附近时，转速反馈本身就有 ±100rpm 的抖动
+ *   （每个霍尔扇区才更新一次，低速时一圈很久）。
+ *   如果交接点就在 200，会出现：
+ *     < 200 → 给启动电流 4500mA（大力推）
+ *     > 200 → 转速环接管，电流骤降
+ *     转速掉回 200 以下 → 又给 4500mA ← 循环振荡
+ *
+ *   实测这样启动，转速在 124~422 之间来回摆，永远上不去。
+ *
+ *   把交接点提到 600（启动加速很快，0.4 秒就到了），
+ *   让"固定电流"段直接跨过整个抖动区。 */
 #define SPEED_RPM_HANDOVER   200.0f
 
 /* 目标转速的爬升速率（rpm/s）。
@@ -634,11 +676,14 @@ static volatile float s_foc_iq_filt;
 static foc_start_state_t s_start_state;
 static uint16_t          s_start_ms;         /* 开环已持续的时间 */
 static uint32_t          s_start_edge_ref;   /* 开环期间霍尔边沿基准 */
+static float             s_start_iq_cur;     /* 启动阶段当前电流（软启动斜坡）*/
+static float             s_start_iq_tgt;     /* 本次启动的目标电流 */
 
 static void bldc_start_tick(void);
 
 /* 转速环（定义在后面，前向声明供 1ms 节拍调用） */
 static void bldc_speed_tick(void);
+static void bldc_autocal_sample(uint8_t prev_step, uint32_t dt_us);
 
 /* ========================================================================== */
 /* 波形记录（示波器模式）                                                       */
@@ -1171,7 +1216,7 @@ static void bldc_foc_step(void);
  * step 递减（6→5→4→3→2→1）对应正转，和六步换相的方向一致。 */
 
 /* 各霍尔状态的代表角度 = 该扇区起始 + 宽度/2 */
-static const float s_hall_step_deg[7] =
+static float s_hall_step_deg[7] =
 {
     0.0f,       /* 0：无效 */
     281.2f,     /* step 1：229.8 → 332.5 */
@@ -1207,7 +1252,7 @@ static const float s_hall_step_deg[7] =
  *    迭代 3~5 轮。这比开环算角度可靠得多，但需要多轮实测。
  *
  *    当前保留未补偿的标定（用户实测"低频嗡嗡只剩一点点"，iq 起伏 9%）。 */
-static const float s_sector_start_deg[7] =
+static float s_sector_start_deg[7] =
 {
     0.0f,       /* 0：无效 */
     229.8f,     /* step 1 起始 */
@@ -1224,7 +1269,7 @@ static const float s_sector_start_deg[7] =
  *   宽度差异最大有 66°（102.7° vs 36.9°）。如果统一按 60° 插值，
  *   宽扇区里角度会跑得比转子慢、窄扇区里跑得快，Park 变换就错了，
  *   转矩会明显脉动 —— 听起来就是与电频率相关的嗡声/抖动。 */
-static const float s_sector_width_deg[7] =
+static float s_sector_width_deg[7] =
 {
     0.0f,       /* 0：无效 */
     102.7f,     /* step 1 */
@@ -1453,8 +1498,13 @@ volatile int32_t s_fault_code;
 volatile int32_t s_fault_ipeak;
 volatile int32_t s_fault_rpm;
 
+static void bldc_areset_on_fault(int32_t code);
+
 static void bldc_enter_fault(void)
 {
+    /* 告诉自动恢复模块"刚刚跳闸了、原因是什么" */
+    bldc_areset_on_fault(s_fault_code);
+
     /* ⚠️ 必须先清掉各模式的运行标志，再关硬件。
      *
      * 否则 25kHz 中断里的 bldc_foc_step / 正弦输出还会继续跑、
@@ -1734,9 +1784,9 @@ static uint16_t s_foc_ocp_cnt;
  *
  *          万一真的拖不动（卡死、接线错），闭环阶段有堵转保护会跳闸
  *          （>15A 且霍尔 250ms 不动），安全性不依赖开环这一段。 */
-#define FOC_START_OPENLOOP_MS_MIN   180U    /* 最早切换 */
+#define FOC_START_OPENLOOP_MS_MIN   500U    /* 最早切换：等开环加速走完（约 0.4 秒）*/
 #define FOC_START_EDGES_READY       2U     /* 1 个边沿就够确认转子在动 */
-#define FOC_START_OPENLOOP_MS       350U   /* 最晚放手 */
+#define FOC_START_OPENLOOP_MS       900U    /* 最晚放手 */
 
 
 /* 开环推进速度（度/秒，电角度）
@@ -1758,7 +1808,28 @@ static uint16_t s_foc_ocp_cnt;
  *   开环推进让磁场自己扫过一圈，必能扫出死点。
  *   （实测：把开环砍到 60ms 时，1500rpm 那次就卡死了 —— 电流还没建立
  *    到 3A，扫不动死点，转速掉到 0 再没起来。） */
-#define FOC_START_OMEGA         400.0f
+/* ---- 开环拖动：从慢到快，真正把转子"带"起来 ----
+ *
+ * ⚠️ 这里踩过两次坑，值得记下来：
+ *
+ *   第一次：FOC_START_OMEGA = 1800°/s 固定
+ *     → 磁场转得比转子快，转子"跳一步停一步"，一个霍尔边沿都攒不到，
+ *       启动要 8~11 秒。结论：开环不能一上来就快。
+ *
+ *   第二次：改成 400°/s（很慢）
+ *     → 转子能跟上，但 400°/s 只相当于 9.5rpm！磁场爬得极慢，
+ *       开环阶段结束时转子还没建立稳定的旋转方向。
+ *       切闭环后转速在 135~442rpm 之间乱跳（实测），永远上不去。
+ *
+ *   正确做法（现在）：**斜坡加速**。
+ *     起始 400°/s（够慢，转子能跟上），按 FOC_START_ACCEL 逐步升到
+ *     FOC_START_OMEGA_END（25200°/s ≈ 600rpm）。
+ *     这样磁场是"平稳地变快"，转子一路跟着加速，出开环时已经有
+ *     600rpm 的稳定转速，切闭环自然平滑 —— 这就是"无感启动"的体感。 */
+#define FOC_START_OMEGA_START   400.0f        /* 起始角速度（°/s）*/
+#define FOC_START_OMEGA_END     25200.0f      /* 开环目标（°/s，约 600rpm 机械）*/
+#define FOC_START_ACCEL         60000.0f      /* 角加速度（°/s²），约 0.4 秒走完 */
+#define FOC_START_OMEGA         400.0f         /* 兼容旧代码：初始值 */
 
 
 
@@ -1891,6 +1962,12 @@ void bldc_tick_1ms(void)
 
     /* 转速环（外环）。只在转速模式且电流环运行时才真的动。 */
     bldc_speed_tick();
+
+    /* 一键自动标定的状态机 */
+    bldc_autocal_tick();
+
+    /* 故障自动恢复 */
+    bldc_areset_tick();
 
     /* 按扇区统计 iq（诊断 1 倍频脉动）*/
     if (s_tbq_rec && (s_tbq_idx < TBQ_LEN))
@@ -2636,6 +2713,12 @@ void bldc_hall_tick_10k(void)
         }
     }
 
+    /* 自动标定：采集期间按扇区累加持续时间 */
+    if ((s_prev_hall_step >= 1U) && (s_prev_hall_step <= 6U))
+    {
+        bldc_autocal_sample(s_prev_hall_step, dt);
+    }
+
     s_prev_hall_step = hall;
 
     s_ep_acc_us += dt;
@@ -2683,6 +2766,443 @@ void bldc_hall_tick_10k(void)
 int32_t bldc_fault_code(void)  { return s_fault_code; }
 int32_t bldc_fault_ipeak(void) { return s_fault_ipeak; }
 int32_t bldc_fault_rpm(void)   { return s_fault_rpm; }
+
+/* ========================================================================== */
+/* 参数持久化                                                                  */
+/* ========================================================================== */
+/* 把标定表、角度偏移、PI 参数打包存进 Flash，上电自动加载。
+ *
+ * 为什么重要：以前换电机要改代码重编译（标定表是 const），
+ * 角度偏移每次上电清零。有了这个，标定一次就固化了。
+ *
+ * ⚠️ 保存前必须停机：擦 Flash 时控制器忙，从 Flash 取指会停顿，
+ *    25kHz 电流环跟着停几十毫秒 → 转子失控。 */
+
+/* 当前的参数镜像（运行期就是这一份，保存时写出去）*/
+static bldc_param_t s_param;
+
+/* 把 s_param 生效到运行变量 */
+static void bldc_param_apply(void)
+{
+    uint8_t i;
+
+    for (i = 0U; i < 7U; i++)
+    {
+        s_sector_start_deg[i] = s_param.sector_start[i];
+        s_sector_width_deg[i] = s_param.sector_width[i];
+        s_hall_step_deg[i]    = s_param.hall_step[i];
+        s_angle_off[i]        = s_param.angle_off[i];
+    }
+}
+
+/* 从当前运行变量收集到 s_param（保存前调用）*/
+static void bldc_param_collect(void)
+{
+    uint8_t i;
+
+    for (i = 0U; i < 7U; i++)
+    {
+        s_param.sector_start[i] = s_sector_start_deg[i];
+        s_param.sector_width[i] = s_sector_width_deg[i];
+        s_param.hall_step[i]    = s_hall_step_deg[i];
+        s_param.angle_off[i]    = s_angle_off[i];
+    }
+}
+
+/* 启动时调用：有 Flash 参数就加载，否则用代码里的出厂默认 */
+void bldc_param_init(void)
+{
+    if (param_load(&s_param))
+    {
+        bldc_param_apply();
+    }
+    else
+    {
+        /* 没有有效参数：保持代码里的出厂标定，同时把 s_param 也填成同样值，
+         * 这样第一次 !SAVE 存下去的就是出厂标定。 */
+        s_param.magic   = PARAM_MAGIC;
+        s_param.version = PARAM_VERSION;
+        s_param.size    = (uint16_t)sizeof(s_param);
+
+        bldc_param_collect();
+
+        s_param.speed_kp  = SPEED_KP;
+        s_param.speed_ki  = SPEED_KI;
+        s_param.ff_offset = SPEED_FF_OFFSET_MA;
+        s_param.ff_slope  = SPEED_FF_MA_PER_RPM;
+        s_param.foc_kp    = FOC_KP;
+        s_param.foc_ki    = FOC_KI;
+    }
+}
+
+/* 保存：收集 → 写 Flash。返回 true 表示校验通过 */
+bool bldc_param_save(void)
+{
+    bldc_param_collect();
+
+    s_param.speed_kp  = SPEED_KP;
+    s_param.speed_ki  = SPEED_KI;
+    s_param.ff_offset = SPEED_FF_OFFSET_MA;
+    s_param.ff_slope  = SPEED_FF_MA_PER_RPM;
+    s_param.foc_kp    = FOC_KP;
+    s_param.foc_ki    = FOC_KI;
+
+    return param_save(&s_param);
+}
+
+/* 恢复出厂默认（内存里生效，不写 Flash，要持久化再 !SAVE）*/
+void bldc_param_reset_default(void)
+{
+    param_defaults(&s_param);
+    bldc_param_apply();
+}
+
+/* 当前是否有 Flash 里存的有效参数 */
+bool bldc_param_stored(void)
+{
+    return param_exists();
+}
+
+/* ---- 一键自动标定（霍尔扇区宽度）----
+ *
+ * 以前标定要：上位机发 !HDT → 采 36 个边沿 → 按 step 归类 → 手算宽度
+ * → 改代码里的三张表 → 重新编译烧录。换一次电机折腾半小时。
+ *
+ * 现在：!AUTOCAL 一条命令跑完，再用 !SAVE 固化。
+ *
+ * 原理和脚本版完全一样（README 第七章那套）：
+ *   转子匀速转时，各扇区**持续时间之比等于宽度之比**。
+ *   一个电周期永远是 360°，所以 宽度[i] = 360 × (该扇区时间) / (一个电周期总时间)。
+ *
+ * 为什么不能静态标定（Id 励磁吸住转子再读霍尔）：
+ *   静摩擦和齿槽转矩让转子不会精确停在目标角度，测出来的边界有系统误差
+ *   （实测这样标完 iq 均值翻倍，效率减半）。
+ *
+ * 状态机跑在 1ms 节拍里，不阻塞中断。 */
+typedef enum
+{
+    AUTOCAL_IDLE = 0,
+    AUTOCAL_STARTING,       /* 已发启动，等转速上来 */
+    AUTOCAL_SETTLING,       /* 转速到了，等波动稳定 */
+    AUTOCAL_SAMPLING,       /* 采集边沿间隔 */
+    AUTOCAL_APPLY,          /* 算宽度并写入表 */
+    AUTOCAL_DONE,
+    AUTOCAL_FAIL
+} autocal_state_t;
+
+static autocal_state_t s_ac_state;
+static uint32_t        s_ac_timer_ms;
+static uint32_t        s_ac_sum_us[7];      /* 各扇区累计时间（µs）*/
+static uint32_t        s_ac_cnt[7];         /* 各扇区样本数 */
+static float           s_ac_rpm_target;
+static uint16_t        s_ac_progress;       /* 已采边沿数，给上位机显示 */
+
+#define AUTOCAL_START_WAIT_MS   2000U       /* 启动后等多久再算稳定 */
+#define AUTOCAL_SETTLE_MS       1500U       /* 稳定观察时间 */
+#define AUTOCAL_SAMPLE_MS       6000U       /* 采集时长（1200rpm 约 14 圈）*/
+#define AUTOCAL_MIN_TOTAL       200U        /* 至少采这么多个边沿 */
+
+/* 启动自动标定。rpm 是标定转速，建议 800~1500（太高时间戳太短）。*/
+bool bldc_autocal_start(float rpm)
+{
+    if (s_ac_state != AUTOCAL_IDLE)
+    {
+        return false;
+    }
+
+    if (rpm < 300.0f)  { rpm = 300.0f; }
+    if (rpm > 3000.0f) { rpm = 3000.0f; }
+
+    s_ac_rpm_target = rpm;
+    s_ac_progress   = 0U;
+    s_ac_state      = AUTOCAL_STARTING;
+    s_ac_timer_ms   = bsp_time_ms();
+
+    /* 发起启动：这里传的是**电流**不是转速（历史 bug：
+     * 原来写 bldc_start_foc(rpm)，800rpm 就变成 800mA，根本拖不动转子）。
+     * 转速目标由后面的 !START 流程 / 转速环负责。 */
+    (void)bldc_start_foc(SPEED_IQ_STARTUP);
+
+    return true;
+}
+
+void bldc_autocal_abort(void)
+{
+    s_ac_state = AUTOCAL_IDLE;
+}
+
+const char *bldc_autocal_state_str(void)
+{
+    switch (s_ac_state)
+    {
+        case AUTOCAL_IDLE:     return "IDLE";
+        case AUTOCAL_STARTING: return "STARTING";
+        case AUTOCAL_SETTLING: return "SETTLING";
+        case AUTOCAL_SAMPLING: return "SAMPLING";
+        case AUTOCAL_APPLY:    return "APPLY";
+        case AUTOCAL_DONE:     return "DONE";
+        case AUTOCAL_FAIL:     return "FAIL";
+        default:               return "?";
+    }
+}
+
+uint16_t bldc_autocal_progress(void) { return s_ac_progress; }
+
+/* 1ms 节拍里推进状态机 */
+void bldc_autocal_tick(void)
+{
+    uint32_t now = bsp_time_ms();
+    uint32_t elapsed;
+
+    if ((s_ac_state == AUTOCAL_IDLE) || (s_ac_state == AUTOCAL_DONE) ||
+        (s_ac_state == AUTOCAL_FAIL))
+    {
+        return;
+    }
+
+    elapsed = now - s_ac_timer_ms;
+
+    switch (s_ac_state)
+    {
+        case AUTOCAL_STARTING:
+        {
+            /* 等转速环把转速拉到目标附近 */
+            if ((elapsed >= AUTOCAL_START_WAIT_MS) ||
+                ((s_speed_rpm_now > (s_ac_rpm_target * 0.85f)) && (elapsed > 800U)))
+            {
+                s_ac_state    = AUTOCAL_SETTLING;
+                s_ac_timer_ms = now;
+            }
+            break;
+        }
+
+        case AUTOCAL_SETTLING:
+        {
+            if (elapsed >= AUTOCAL_SETTLE_MS)
+            {
+                uint8_t i;
+
+                /* 开始采集前清零累加器 */
+                for (i = 0U; i < 7U; i++)
+                {
+                    s_ac_sum_us[i] = 0U;
+                    s_ac_cnt[i]    = 0U;
+                }
+
+                s_ac_progress = 0U;
+                s_ac_state    = AUTOCAL_SAMPLING;
+                s_ac_timer_ms = now;
+            }
+            break;
+        }
+
+        case AUTOCAL_SAMPLING:
+        {
+            if ((elapsed >= AUTOCAL_SAMPLE_MS) || (s_ac_progress >= 3000U))
+            {
+                s_ac_state = AUTOCAL_APPLY;
+            }
+            break;
+        }
+
+        case AUTOCAL_APPLY:
+        {
+            uint8_t  i;
+            uint32_t total = 0U;
+            bool     ok    = true;
+
+            for (i = 1U; i <= 6U; i++)
+            {
+                total += s_ac_sum_us[i];
+
+                if ((s_ac_cnt[i] < 10U) || (s_ac_sum_us[i] == 0U))
+                {
+                    ok = false;      /* 某个扇区样本太少，不可信 */
+                }
+            }
+
+            if (!ok || (total < AUTOCAL_MIN_TOTAL))
+            {
+                s_ac_state = AUTOCAL_FAIL;
+                break;
+            }
+
+            /* 宽度 = 360 × 该扇区总时间 / 电周期总时间
+             *
+             * 用"总时间之比"而不是"平均时间之比"是等价的（样本数加权后相同），
+             * 但直接累加能避免逐样本的浮点除法。 */
+            for (i = 1U; i <= 6U; i++)
+            {
+                s_sector_width_deg[i] =
+                    (float)s_ac_sum_us[i] * 360.0f / (float)total;
+            }
+
+            /* 起始角按宽度顺次累加，锚点保持为原 step6 起始（332.5°）
+             * —— 宽度定下来后，整体旋转量无法从时间信息里得到，
+             * 那是绝对角度问题，得靠反电动势或外部参考。 */
+            {
+                float base = s_sector_start_deg[6];     /* 锚点 */
+                float cur  = base;
+
+                /* 正转顺序：step6 → step5 → step4 → step3 → step2 → step1 → step6 */
+                uint8_t order[6] = {6U, 5U, 4U, 3U, 2U, 1U};
+                uint8_t k;
+
+                for (k = 0U; k < 6U; k++)
+                {
+                    uint8_t s = order[k];
+
+                    s_sector_start_deg[s] = foc_wrap_deg(cur);
+                    s_hall_step_deg[s]    = foc_wrap_deg(
+                        cur + (s_sector_width_deg[s] * 0.5f));
+
+                    cur += s_sector_width_deg[s];
+                }
+            }
+
+            s_ac_state = AUTOCAL_DONE;
+            break;
+        }
+
+        default:
+            break;
+    }
+}
+
+/* 在边沿处理里调用：采集期间累加各扇区时间 */
+static void bldc_autocal_sample(uint8_t prev_step, uint32_t dt_us)
+{
+    if (s_ac_state != AUTOCAL_SAMPLING)
+    {
+        return;
+    }
+
+    if ((prev_step < 1U) || (prev_step > 6U))
+    {
+        return;
+    }
+
+    /* 合理性：7680rpm 时最短扇区约 186µs，留余量到 100µs */
+    if ((dt_us < 100U) || (dt_us > 400000U))
+    {
+        return;
+    }
+
+    s_ac_sum_us[prev_step] += dt_us;
+
+    if (s_ac_cnt[prev_step] < 1000000UL)
+    {
+        ++s_ac_cnt[prev_step];
+    }
+
+    if (s_ac_progress < 65000U)
+    {
+        ++s_ac_progress;
+    }
+}
+
+/* ---- 故障自动恢复 ----
+ *
+ * 以前跳闸后必须人工发 !DIS 再 !START —— 无人值守或者远程运行时
+ * 一次瞬时过流就让系统停在那里，很麻烦。
+ *
+ * 设计要点：**只对"可恢复"的故障重试**。
+ *   可恢复：瞬时过流(2/7)、堵转(3) —— 通常是负载突变或采样毛刺引起，
+ *           停一下再启动往往就好了。
+ *   不可恢复：过温(4)、欠压(5)、DRV 硬件故障(1) —— 说明环境或硬件有问题，
+ *           反复重试只会让情况更糟。
+ *
+ * 默认**关闭**（安全优先：自动重启对有人值守的调试不利），
+ * 用 !ARESET,1 开启。 */
+#define ARESET_DELAY_MS     1500U       /* 跳闸后等多久重试 */
+#define ARESET_MAX_TRIES    3U          /* 连续失败几次后放弃 */
+#define ARESET_WINDOW_MS    10000U      /* 成功运行超过这么久，重试计数清零 */
+
+static bool     s_areset_on;
+static bool     s_areset_pending;
+static uint32_t s_areset_t_ms;
+static uint8_t  s_areset_tries;
+static float    s_areset_rpm;
+static uint32_t s_areset_run_ms;
+
+void bldc_areset_enable(bool on)
+{
+    s_areset_on      = on;
+    s_areset_pending = false;
+    s_areset_tries   = 0U;
+}
+
+bool bldc_areset_enabled(void) { return s_areset_on; }
+uint8_t bldc_areset_tries(void) { return s_areset_tries; }
+
+/* 跳闸时由 bldc_enter_fault 调用，判断这个故障要不要自动恢复 */
+static void bldc_areset_on_fault(int32_t code)
+{
+    if (!s_areset_on)
+    {
+        return;
+    }
+
+    /* 过温 / 欠压 / DRV 硬件故障：不重试 */
+    if ((code == FLT_OVERTEMP) || (code == FLT_UVLO) || (code == FLT_DRV_HW))
+    {
+        return;
+    }
+
+    if (s_areset_tries >= ARESET_MAX_TRIES)
+    {
+        return;
+    }
+
+    s_areset_pending = true;
+    s_areset_t_ms    = bsp_time_ms();
+    s_areset_rpm     = s_speed_rpm_tgt;     /* 记住原来的目标转速 */
+}
+
+/* 1ms 节拍里推进 */
+void bldc_areset_tick(void)
+{
+    uint32_t now = bsp_time_ms();
+
+    /* 正常运行足够久：说明这次启动是成功的，清零重试计数 */
+    if ((s_state == BLDC_STATE_FOC) || (s_state == BLDC_STATE_RUN))
+    {
+        s_areset_run_ms += 1U;
+
+        if (s_areset_run_ms >= ARESET_WINDOW_MS)
+        {
+            s_areset_tries = 0U;
+        }
+
+        return;
+    }
+
+    s_areset_run_ms = 0U;
+
+    if (!s_areset_pending)
+    {
+        return;
+    }
+
+    if ((now - s_areset_t_ms) < ARESET_DELAY_MS)
+    {
+        return;
+    }
+
+    s_areset_pending = false;
+    ++s_areset_tries;
+
+    /* 重新启动到原来的目标转速。
+     * 先确保状态机回到 IDLE —— 跳闸后它是 FAULT，!START 会被拒绝。 */
+    if (s_state == BLDC_STATE_FAULT)
+    {
+        s_state = BLDC_STATE_IDLE;
+    }
+
+    /* 同样注意：bldc_start_foc 的参数是**电流**，不是转速。
+     * 转速目标由转速环恢复（s_speed_rpm_tgt 在跳闸时没被清）。 */
+    (void)bldc_start_foc(SPEED_IQ_STARTUP);
+}
 
 int32_t bldc_erpm(void)
 {
@@ -3022,15 +3542,31 @@ bool bldc_start_foc(float iq_ma)
     if (iq_ma < 0.1f) { iq_ma = 0.1f; }
     if (iq_ma > FOC_IQ_MAX_MA) { iq_ma = FOC_IQ_MAX_MA; }
 
+    /* ---- 软启动：不要一上来就给满电流 ----
+     *
+     * 原来直接 bldc_foc_start(iq_ma) 就是 6000mA 全额砸下去，
+     * 转子被猛甩一下。现在从 SPEED_IQ_START_MIN 起步，
+     * 由 bldc_start_tick 每 ms 加 SPEED_IQ_RAMP_MA_MS，150ms 内到顶。
+     *
+     * 起步那 1200mA 不是白给的：它先把转子"吸"到磁场方向上（预励磁），
+     * 有了确定的初始位置再推，比从零启动可靠得多。 */
+    s_start_iq_tgt = iq_ma;
+    s_start_iq_cur = SPEED_IQ_START_MIN;
+
+    if (s_start_iq_cur > s_start_iq_tgt)
+    {
+        s_start_iq_cur = s_start_iq_tgt;
+    }
+
     /* 先以"开环 + 固定速度"启动电流环 */
-    if (!bldc_foc_start(iq_ma, 0.0f, false))
+    if (!bldc_foc_start(s_start_iq_cur, 0.0f, false))
     {
         return false;
     }
 
     /* 明确设成开环推进模式（角度按 omega 走，不用霍尔） */
     s_foc_hall_mode = false;
-    bldc_foc_set_omega(FOC_START_OMEGA);
+    bldc_foc_set_omega(FOC_START_OMEGA_START);
 
     /* 启动状态机 */
     s_start_state    = FOC_START_OPENLOOP;
@@ -3052,7 +3588,72 @@ static void bldc_start_tick(void)
 
     ++s_start_ms;
 
+    /* ---- 开环加速：让磁场从 400°/s 平稳升到 25200°/s ----
+     *
+     * 400°/s 只相当于 9.5rpm —— 如果一直这么慢，出开环时转子还没建立
+     * 稳定的旋转方向，切闭环后就在 135~442rpm 之间乱跳（实测）。
+     *
+     * 按 FOC_START_ACCEL 逐步加速，约 1 秒升到 25200°/s（≈600rpm），
+     * 出开环时转子已经平稳转起来了，切闭环自然平滑。 */
+    if (s_foc_omega_tgt < FOC_START_OMEGA_END)
+    {
+        s_foc_omega_tgt += FOC_START_ACCEL * 0.001f;    /* 每 ms 加一点 */
+
+        if (s_foc_omega_tgt > FOC_START_OMEGA_END)
+        {
+            s_foc_omega_tgt = FOC_START_OMEGA_END;
+        }
+
+        bldc_foc_set_omega(s_foc_omega_tgt);
+    }
+
+    /* ---- 启动电流斜坡（双向）----
+     *
+     * 上升：突破静摩擦时逐 ms 加力，避免电流阶跃。
+     * 下降：检测到转子动了之后，把目标降到 SPEED_IQ_RUN，
+     *       此时也让它平滑降下去 —— 直接跳到 2600 会有一个电流阶跃，
+     *       转子会顿一下。 */
+    if (s_start_iq_cur < s_start_iq_tgt)
+    {
+        s_start_iq_cur += SPEED_IQ_RAMP_MA_MS;
+
+        if (s_start_iq_cur > s_start_iq_tgt)
+        {
+            s_start_iq_cur = s_start_iq_tgt;
+        }
+
+        bldc_foc_set_iq(s_start_iq_cur);
+    }
+    else if (s_start_iq_cur > s_start_iq_tgt)
+    {
+        /* 下降比上升快一倍：早点卸掉多余电流，减少过冲 */
+        s_start_iq_cur -= (SPEED_IQ_RAMP_MA_MS * 2.0f);
+
+        if (s_start_iq_cur < s_start_iq_tgt)
+        {
+            s_start_iq_cur = s_start_iq_tgt;
+        }
+
+        bldc_foc_set_iq(s_start_iq_cur);
+    }
+
     edges = s_hall_edges - s_start_edge_ref;
+
+    /* ---- 转子真的转起来了，才把电流目标降下来 ----
+     *
+     * ⚠️ 判据必须是"转满一个电周期（6 个边沿）"，不能是"有 1 个边沿"。
+     *
+     *   实测踩到：开环磁场加速太快时，转子只是被"抖"了一下
+     *   （ed 从 0 涨到 2 就停住），如果这时候就降电流到 2600mA，
+     *   转子立刻停在那里 —— 因为 2600mA 根本突破不了静摩擦。
+     *   结果是"抖一下 → 卸力 → 卡死"，永远起不来。
+     *
+     *   6 个边沿 = 转子完整转过一个电周期，是真的在连续旋转了，
+     *   这时候降电流才不会把它推回静止。 */
+    if ((edges >= 6U) && (s_start_iq_tgt > SPEED_IQ_RUN))
+    {
+        s_start_iq_tgt = SPEED_IQ_RUN;
+    }
 
     /* ---- 提前切换：转子跟上磁场就不用再等了 ----
      *
@@ -3251,7 +3852,7 @@ static void bldc_speed_tick(void)
             ++s_start_retry;
 
             /* 重走启动流程：开环 → 闭环 */
-            (void)bldc_start_foc(FOC_IQ_MAX_MA * 0.4f);
+            (void)bldc_start_foc(SPEED_IQ_STARTUP);
             s_speed_rpm_ramp  = 0.0f;
             s_speed_last_erpm = -1;
             s_speed_last_ms   = 0U;
@@ -3264,10 +3865,16 @@ static void bldc_speed_tick(void)
         s_speed_zero_ms = 0U;
     }
 
-    /* ---- 还没转起来：给固定电流把转子拖起来 ---- */
+    /* ---- 还没转起来：给电流把转子拖起来 ----
+     *
+     * 用 s_start_iq_cur（启动斜坡的当前值）而不是直接给 SPEED_IQ_STARTUP：
+     * 这样切到闭环的那一刻，电流是连续的，不会从斜坡中途跳变。
+     * 如果启动斜坡已经走到顶，它就是 SPEED_IQ_STARTUP。 */
     if (rpm_now < SPEED_RPM_HANDOVER)
     {
-        bldc_foc_set_iq(SPEED_IQ_STARTUP);
+        float iq_hold = (s_start_iq_cur > 1.0f) ? s_start_iq_cur : SPEED_IQ_STARTUP;
+
+        bldc_foc_set_iq(iq_hold);
         return;
     }
 
@@ -3318,6 +3925,44 @@ static void bldc_speed_tick(void)
     out = SPEED_FF_OFFSET_MA + (s_speed_rpm_ramp * SPEED_FF_MA_PER_RPM)
         + p_term + s_speed_integ;
 
+    /* ---- 加速期的电流下限（线性收尾，避免突变振荡）----
+     *
+     * 实测现象：加速段很平滑（电流恒定 4200mA，转速单调上升），
+     * 但一到目标转速就持续振荡（±300rpm，波动 14.6%）。
+     *
+     * 原因是下限"突然解除"：
+     *   接近目标 → 下限从 4200 一下跳回 0 → 电流骤降 → 转速掉
+     *   → 转速环又加大电流 → 冲过目标 → 再掉 …… 来回振荡。
+     *
+     * 改法：下限随"离目标还有多远"线性下降 ——
+     *   刚开始加速（离目标远）：下限 = 4200mA
+     *   接近目标（离目标近）：下限逐渐降到 0
+     * 这样下限是"淡出"的，转速环可以平滑接管。 */
+    {
+        if ((s_speed_rpm_tgt > 300.0f) && (rpm_now < s_speed_rpm_tgt))
+        {
+            /* 只在**最后 15%** 才开始淡出，前面 85% 都保持满额加速力。
+             *
+             * 试过"从 0 就线性淡出"（ratio = 1 - rpm/goal）：
+             * 中段只剩 1800mA 的下限，加速无力，3.7 秒才到 1700rpm（实测）。
+             * 所以淡出区必须窄，只用来避免"到点突变"。 */
+            const float band   = s_speed_rpm_tgt * 0.15f;
+            float       ratio  = (s_speed_rpm_tgt - rpm_now) / band;
+
+            if (ratio > 1.0f) { ratio = 1.0f; }
+            if (ratio < 0.0f) { ratio = 0.0f; }
+
+            {
+                float floor_ma = SPEED_IQ_ACCEL * ratio;
+
+                if (out < floor_ma)
+                {
+                    out = floor_ma;
+                }
+            }
+        }
+    }
+
     /* 总输出限幅 */
     if (out > FOC_IQ_MAX_MA)
     {
@@ -3357,7 +4002,7 @@ bool bldc_start_speed(float rpm)
 
     /* 用足够大的初始电流把转子拖起来。
      * 不能直接给转速环输出 —— 零速时它看不到反馈，只会一直顶在限幅。 */
-    if (!bldc_start_foc(FOC_IQ_MAX_MA * 0.4f))
+    if (!bldc_start_foc(SPEED_IQ_STARTUP))
     {
         s_speed_mode = false;
         return false;

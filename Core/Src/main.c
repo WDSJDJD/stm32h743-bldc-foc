@@ -83,6 +83,19 @@ int main(void)
         Error_Handler();
     }
 
+    /* ---- 3b. 加载 Flash 里存的标定参数 ----
+     *
+     * 必须在 bldc_init() 之后：那时霍尔默认表已经在内存里，
+     * 有 Flash 参数就覆盖上去。没有的话保持出厂标定。
+     *
+     * 这一步只读 Flash，不动硬件，不影响下面的零漂校准。 */
+    bldc_param_init();
+
+    if (bldc_param_stored())
+    {
+        comm_print("#OK,param loaded from flash\r\n");
+    }
+
     /* ---- 4. 电流零点校准 ----
      * 必须在 DRV8323H 使能之前做：此时分流电阻上无电流，
      * 读到的就是纯零点偏置。 */
