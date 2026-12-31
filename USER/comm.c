@@ -885,6 +885,43 @@ static void comm_handle_line(const char *cmd)
         return;
     }
 
+    /* ---- !TBQ：按扇区统计平均转矩电流（诊断 1 倍频脉动）---- */
+    if (strcmp(cmd, "TBQ") == 0)
+    {
+        if (!bldc_tbq_start())
+        {
+            comm_print("#ERR,TBQ_BUSY\r\n");
+            return;
+        }
+        comm_print("#OK,TBQ,rec\r\n");
+        return;
+    }
+
+    /* ---- !TBQR：读结果（6 个扇区的平均 iq）---- */
+    if (strcmp(cmd, "TBQR") == 0)
+    {
+        int32_t  avg[7];
+        int32_t  avgId[7];
+        uint16_t cnt[7];
+        uint8_t  i;
+
+        bldc_tbq_avg(avg, cnt);
+        bldc_tbq_avg_id(avgId, cnt);
+
+        /* 格式: #OK,TBQR,n=<总样本>,<iq>,<id>,<cnt> × 6 */
+        (void)snprintf(s_tx, sizeof(s_tx), "#OK,TBQR,n=%u", (unsigned)bldc_tbq_len());
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+
+        for (i = 1U; i <= 6U; i++)
+        {
+            (void)snprintf(s_tx, sizeof(s_tx), ",%ld,%ld,%u",
+                           (long)avg[i], (long)avgId[i], (unsigned)cnt[i]);
+            comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        }
+        comm_print("\r\n");
+        return;
+    }
+
     /* ---- !WB,<block>：读一块波形数据 ----
      *
      * 每块 24 点（24 × 3 个值，每个最多 7 字符，共约 500 字节）。

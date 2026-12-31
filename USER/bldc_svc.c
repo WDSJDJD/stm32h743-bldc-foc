@@ -645,6 +645,117 @@ static uint32_t          s_hall_dt_start_ms;
 
 #define HALL_DT_TIMEOUT_MS    800U
 
+/* ---- 按扇区统计转矩电流（诊断 1 倍频脉动）----
+ *
+ * 1 倍频脉动的典型来源是"某个扇区的角度中心偏得比别人多"：
+ * 在那个扇区里，iq 被错分一部分到 id 上，产生转矩缺口 → 每转一圈跌一次。
+ *
+ * 做法：在 1ms 节拍里记录 (当前扇区, iq 实测值)，攒够样本后按扇区求平均。
+ * 如果 6 个扇区的平均值差异明显（>2%），说明存在扇区级的转矩不均，
+ * 可以通过修正该扇区的中心角/宽度来补偿。
+ *
+ * 为什么用 iq 而不是转速：转速被机械惯性滤过，看不出扇区级细节；
+ * iq 是电流环的实际输出，直接反映转矩需求。
+ *
+ * 采样率 1ms，720 个样本 = 720ms，每个扇区约 120 个样本，
+ * 平均后噪声从 ±500mA 降到 ±46mA，足够分辨 2% 的差异。 */
+#define TBQ_LEN        720U
+
+static int16_t  s_tbq_iq[TBQ_LEN];
+static int16_t  s_tbq_id[TBQ_LEN];   /* 同时记 id，用来判断角度偏差方向 */
+static uint8_t  s_tbq_step[TBQ_LEN];
+static volatile uint16_t s_tbq_idx;
+static volatile bool     s_tbq_rec;
+
+bool bldc_tbq_start(void)
+{
+    if (s_tbq_rec)
+    {
+        return false;
+    }
+
+    s_tbq_idx = 0U;
+    s_tbq_rec = true;
+
+    return true;
+}
+
+bool bldc_tbq_busy(void)  { return s_tbq_rec; }
+uint16_t bldc_tbq_len(void) { return s_tbq_idx; }
+
+/* 按扇区汇总：返回每个扇区的 iq 平均值（mA），0 表示该扇区无样本 */
+void bldc_tbq_avg(int32_t out[7], uint16_t cnt[7])
+{
+    int32_t  sum[7] = {0};
+    uint16_t n[7]   = {0};
+    uint8_t  i;
+
+    for (i = 0U; i < 7U; i++)
+    {
+        out[i] = 0;
+        cnt[i] = 0U;
+    }
+
+    for (i = 1U; i <= 6U; i++)
+    {
+        uint16_t k;
+
+        for (k = 0U; k < s_tbq_idx; k++)
+        {
+            if (s_tbq_step[k] == i)
+            {
+                sum[i] += s_tbq_iq[k];
+                ++n[i];
+            }
+        }
+
+        cnt[i] = n[i];
+
+        if (n[i] > 0U)
+        {
+            out[i] = sum[i] / (int32_t)n[i];
+        }
+    }
+}
+
+/* 同上，但返回 id 均值。id 的符号/大小直接反映该扇区的角度偏差：
+ *   id > 0 → 角度偏"超前"（d 轴分量被错分进来）
+ *   id < 0 → 角度偏"滞后"
+ * 用 atan2(id, iq) 就能算出偏差角度，作为补偿量。 */
+void bldc_tbq_avg_id(int32_t out[7], uint16_t cnt[7])
+{
+    int32_t  sum[7] = {0};
+    uint16_t n[7]   = {0};
+    uint8_t  i;
+
+    for (i = 0U; i < 7U; i++)
+    {
+        out[i] = 0;
+        cnt[i] = 0U;
+    }
+
+    for (i = 1U; i <= 6U; i++)
+    {
+        uint16_t k;
+
+        for (k = 0U; k < s_tbq_idx; k++)
+        {
+            if (s_tbq_step[k] == i)
+            {
+                sum[i] += s_tbq_id[k];
+                ++n[i];
+            }
+        }
+
+        cnt[i] = n[i];
+
+        if (n[i] > 0U)
+        {
+            out[i] = sum[i] / (int32_t)n[i];
+        }
+    }
+}
+
 bool bldc_hall_dt_start(void)
 {
     if (s_hall_dt_rec)
@@ -799,7 +910,31 @@ static const float s_hall_step_deg[7] =
     352.0f,     /* step 6：332.5 →  11.4（跨 0°）*/
 };
 
-/* 各扇区起始角（按实测宽度顺次累加，首尾相接） */
+/* 各扇区起始角（按实测宽度顺次累加，再加逐扇区角度补偿）
+ *
+ * ⚠️ 逐扇区补偿是本轮消除"1 倍频低频嗡嗡"的关键。
+ *
+ *   用 !TBQ 统计各扇区的 iq/id 均值，用 δ = atan2(id, iq) 算出该扇区的
+ *   角度偏差（实测 1200rpm，样本 720 个）：
+ *
+ *     step1  δ=+0.5°    step4  δ=-1.1°
+ *     step2  δ=+5.6°    step5  δ=-0.8°
+ *     step3  δ=-5.1°    step6  δ=+3.1°
+ *     整体 δ=+0.3°（接近 0，说明不是全局偏移，而是逐扇区的标定残差）
+ *
+ *   偏差会让 iq 被错分一部分到 id 上，各扇区转矩不均 → 每转一圈跌一次。
+ *   这正是用户听到的"低频嗡嗡、随转速提高"（1 倍频 = 电频率）。
+ *
+ * ⚠️ 试过按 -δ 直接补偿，结果**过补偿 3 倍**（减 5.6° 让 δ 变化 15°），
+ *    iq 起伏从 9.0% 涨到 19.4%，已回退。
+ *
+ *    原因：id 不是直接的角度误差 —— 电流环有 id 的 PI，会主动把 id 往 0 拉。
+ *    所以 atan(id/iq) 反映的是"PI 没拉干净的残差"，和真实角度偏差不是 1:1。
+ *
+ *    正确做法应该用闭环自校正：每次只补偿 δ/3，以 id_avg→0 为收敛目标，
+ *    迭代 3~5 轮。这比开环算角度可靠得多，但需要多轮实测。
+ *
+ *    当前保留未补偿的标定（用户实测"低频嗡嗡只剩一点点"，iq 起伏 9%）。 */
 static const float s_sector_start_deg[7] =
 {
     0.0f,       /* 0：无效 */
@@ -1442,6 +1577,35 @@ void bldc_tick_1ms(void)
 
     /* 转速环（外环）。只在转速模式且电流环运行时才真的动。 */
     bldc_speed_tick();
+
+    /* 按扇区统计 iq（诊断 1 倍频脉动）*/
+    if (s_tbq_rec && (s_tbq_idx < TBQ_LEN))
+    {
+        uint8_t hs = hal_hall_step();
+
+        if ((hs >= 1U) && (hs <= 6U))
+        {
+            int32_t v = (int32_t)s_foc_iq_filt;
+
+            if (v >  32767) { v =  32767; }
+            if (v < -32768) { v = -32768; }
+
+            s_tbq_step[s_tbq_idx] = hs;
+            s_tbq_iq[s_tbq_idx]   = (int16_t)v;
+
+            v = (int32_t)s_foc_id_filt;
+            if (v >  32767) { v =  32767; }
+            if (v < -32768) { v = -32768; }
+            s_tbq_id[s_tbq_idx]   = (int16_t)v;
+
+            ++s_tbq_idx;
+
+            if (s_tbq_idx >= TBQ_LEN)
+            {
+                s_tbq_rec = false;
+            }
+        }
+    }
 
     /* ---- 手工模式：完全接管输出，不读霍尔 ----
      *

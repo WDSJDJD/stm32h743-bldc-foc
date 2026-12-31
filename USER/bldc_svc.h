@@ -276,6 +276,14 @@ bool     bldc_hall_dt_busy(void);
 uint8_t  bldc_hall_dt_len(void);
 uint16_t bldc_hall_dt_get(uint8_t idx);
 uint8_t  bldc_hall_dt_step_get(uint8_t idx);   /* 该间隔对应的扇区号 1~6 */
+
+/* ---- 按扇区统计 iq（诊断 1 倍频脉动）----
+ * 如果 6 个扇区的平均 iq 差异 >2%，说明存在扇区级转矩不均。 */
+bool     bldc_tbq_start(void);
+bool     bldc_tbq_busy(void);
+uint16_t bldc_tbq_len(void);
+void     bldc_tbq_avg(int32_t out[7], uint16_t cnt[7]);
+void     bldc_tbq_avg_id(int32_t out[7], uint16_t cnt[7]);   /* id 均值，判断角度偏差方向 */
 float bldc_sine_get_freq(void);
 float bldc_sine_get_tgt(void);
 float bldc_sine_get_amp(void);
