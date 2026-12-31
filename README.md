@@ -65,7 +65,55 @@
 
 ---
 
-## 一、性能速览
+## 一、编译与烧录
+
+### 如何获取 Drivers（本仓库未包含）
+
+`Drivers/` 是 STM32Cube 生成的 HAL 库 + CMSIS（78MB，占原工程 95%），已按开源惯例排除。三种获取方式：
+
+**方式 1：用 CubeMX 重新生成（推荐）**
+
+打开 `222.ioc` → 直接点 `GENERATE CODE` → CubeMX 会自动下载并补齐 `Drivers/`。
+
+**方式 2：从 ST 官网下载**
+
+- [STM32CubeH7 包](https://www.st.com/en/embedded-software/stm32cubeh7.html)
+- 解压后把 `Drivers/STM32H7xx_HAL_Driver` 和 `Drivers/CMSIS` 放到工程根目录
+
+**方式 3：从 STM32CubeMX 安装目录复制**
+
+`%USERPROFILE%\STM32Cube\Repository\STM32Cube_FW_H7_V*` 里有完整的一份。
+
+### 编译
+
+```
+Keil MDK 5.38+ / ARM Compiler 6
+打开 MDK-ARM/222.uvprojx
+F7 编译 → 应输出 Code=~84000, 0 Error 0 Warning
+```
+
+命令行编译：
+```powershell
+D:\Keil_v5\UV4\UV4.exe -b MDK-ARM\222.uvprojx -j0 -o build.log
+```
+
+### 烧录
+
+用 STM32CubeProgrammer CLI（ST-Link）：
+
+```powershell
+# 全片擦除（扇区擦除经常失败，必须用 -e all）
+STM32_Programmer_CLI.exe -c port=SWD mode=UR freq=1000 -e all
+
+# 写入并校验（-v 必须加，要看到 "Download verified successfully"）
+STM32_Programmer_CLI.exe -c port=SWD mode=UR freq=1000 -w MDK-ARM\222\222.hex -v -rst
+```
+
+> **踩坑**：`mode=UR freq=1000` 偶尔报 `Unable to get core ID`，改用 `freq=480` 或 `mode=normal reset=HWrst` 通常能过。
+
+---
+
+## 二、性能速览
 
 | 配置 | erpm | 说明 |
 |---|---|---|
@@ -93,7 +141,7 @@
 
 ---
 
-## 二、快速上手
+## 三、快速上手
 
 ```
 !CALZERO          # 标定电流零点（必须做，每次上电后一次）
@@ -110,7 +158,7 @@
 
 ---
 
-## 三、硬件配置（实测确认）
+## 四、硬件配置（实测确认）
 
 ### 引脚
 
@@ -167,7 +215,7 @@ ADC : PLL2 = 75MHz，16 位，5 通道序列 ≈ 22 µs
 
 ---
 
-## 四、命令表
+## 五、命令表
 
 ### 运行
 
@@ -220,7 +268,7 @@ ADC : PLL2 = 75MHz，16 位，5 通道序列 ≈ 22 µs
 
 ---
 
-## 五、FOC 实现
+## 六、FOC 实现
 
 ### 双闭环结构
 
@@ -343,7 +391,7 @@ id 滤波:   -1,    4,  -17,    0,   -2,    3,  -10,  -16,    7,    5
 
 ---
 
-## 六、霍尔 ↔ 电角度标定（实测）
+## 七、霍尔 ↔ 电角度标定（实测）
 
 用 `!ALIGN,<deg>,5000`（Id 励磁 5A）逐点对齐，读霍尔：
 
@@ -378,7 +426,7 @@ step 1: 225°→345°  120°   ← 特别宽
 
 ---
 
-## 七、安全保护（五层）
+## 八、安全保护（五层）
 
 | 层 | 判据 | 阈值 | 响应 |
 |---|---|---|---|
@@ -407,7 +455,7 @@ s_state = FAULT;
 
 ---
 
-## 八、扇区内插值（性能的关键）
+## 九、扇区内插值（性能的关键）
 
 ### 为什么插值能提升 8.9 倍
 
@@ -490,7 +538,7 @@ static bool s_foc_interp_on = true;   // 默认开启
 
 ---
 
-## 九、已知限制与踩过的坑
+## 十、已知限制与踩过的坑
 
 ### 三相电流波形的采集精度（重要）
 
@@ -587,7 +635,7 @@ STM32_Programmer_CLI -c port=SWD mode=UR freq=1000 -w <hex> -v -rst
 
 ---
 
-## 十、文件结构
+## 十一、文件结构
 
 ```
 222/
@@ -641,7 +689,7 @@ STM32_Programmer_CLI -c port=SWD mode=UR freq=1000 -w <hex> -v -rst
 
 ---
 
-## 十一、下一步可做
+## 十二、下一步可做
 
 ### 已经能用的
 
