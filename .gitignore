@@ -1,0 +1,46 @@
+# ---- ST 官方库（78MB，占仓库 95%）----
+# 这是 STM32Cube 生成的 HAL + CMSIS，不属于本项目代码。
+# 获取方式见 README「如何获取 Drivers」一节。
+Drivers/
+
+# ---- Keil MDK 编译产物 ----
+MDK-ARM/222/
+MDK-ARM/build.log
+MDK-ARM/*.uvguix.*
+MDK-ARM/*.uvprojx.bak
+MDK-ARM/DebugConfig/
+MDK-ARM/RTE/
+*.o
+*.d
+*.axf
+*.map
+*.hex
+*.bin
+*.dep
+*.crf
+*.htm
+*.lnp
+*.lst
+*.iex
+*.sct
+*.build_log.htm
+
+# ---- 临时与备份 ----
+*.bak
+*.tmp
+*~
+*.log
+
+# ---- 编辑器 ----
+.vscode/
+.idea/
+*.swp
+
+# ---- 系统 ----
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# ---- 抓包/截图等临时导出 ----
+host/*.png
+host/*.csv
