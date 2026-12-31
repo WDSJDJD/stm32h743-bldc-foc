@@ -13,6 +13,7 @@
 #include "foc.h"
 #include "main.h"
 #include "param.h"
+#include <string.h>
 
 /* -------------------------------------------------------------------------- */
 /* 六步换相表                                                                  */
@@ -270,6 +271,10 @@ static uint8_t           s_hall_cand_cnt;   /* 连续命中次数 */
  * 累计 6 个边沿 = 一个完整电周期，再算转速，波动小得多。
  * 旧工程也是这么做的（s_hall_acc_us 累计 6 次后刷新 s_hall_period_us）。 */
 static uint32_t          s_ep_acc_us;       /* 6 个边沿的累计时长 */
+/* 转速估计的滑动窗口：最近 6 个扇区时间，每次边沿都重算 —— 见 bldc_hall_tick_10k */
+static uint32_t          s_dt_hist[6];
+static uint8_t           s_dt_idx;
+static uint8_t           s_dt_cnt;
 static uint8_t           s_ep_cnt;          /* 已累计的边沿数 */
 
 /* 霍尔边沿间隔的合理范围（µs）
@@ -1666,6 +1671,9 @@ void bldc_stop(void)
      * 上位机会看到一个不该有的转速，然后过 200ms 才归零。 */
     s_erpm         = 0;
     s_ep_acc_us    = 0U;
+    s_dt_idx       = 0U;
+    s_dt_cnt       = 0U;
+    (void)memset(s_dt_hist, 0, sizeof(s_dt_hist));
     s_ep_cnt       = 0U;
     s_ep_period_us = 0UL;
 
