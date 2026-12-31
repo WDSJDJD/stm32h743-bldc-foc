@@ -289,6 +289,32 @@ bool     bldc_tbq_busy(void);
 uint16_t bldc_tbq_len(void);
 void     bldc_tbq_avg(int32_t out[7], uint16_t cnt[7]);
 void     bldc_tbq_avg_id(int32_t out[7], uint16_t cnt[7]);   /* id 均值，判断角度偏差方向 */
+
+/* ---- 按电角度分桶统计 iq（转矩脉动前馈的标定）----
+ * 60 个桶 × 6°，每桶统计 iq 均值和样本数。
+ * 标定出 iq(θ) 曲线后，前馈补偿量 = -(iq(θ) - mean(iq))。 */
+#define TQ_BUCKETS     60U
+#define TQ_READ_PER    20U      /* 每次串口读 20 个桶 */
+
+void     bldc_tq_stat_start(void);
+void     bldc_tq_stat_stop(void);
+bool     bldc_tq_stat_busy(void);
+uint32_t bldc_tq_stat_total(void);
+bool     bldc_tq_stat_get(uint8_t idx, int32_t *avg, uint16_t *cnt);
+bool     bldc_tq_stat_get_id(uint8_t idx, int32_t *avg, uint16_t *cnt);
+void     bldc_tq_stat_sample(float theta_deg, float iq_ma, float id_ma);
+
+/* ---- 转矩脉动前馈补偿 ----
+ * comp[i] = iq(θ_i) - mean(iq)，由 !TQP 标定数据填入；
+ * 增益 gain 从 1.0 起调。补偿是固定前馈，不构成闭环。 */
+#define TQ_COMP_LEN     60U
+void  bldc_tq_comp_set(uint8_t idx, float ma);
+void  bldc_tq_comp_gain(float g);
+void  bldc_tq_comp_enable(bool on);
+void  bldc_tq_comp_clear(void);
+bool  bldc_tq_comp_is_on(void);
+float bldc_tq_comp_gain_get(void);
+float bldc_tq_comp_ma(float theta_deg);
 float bldc_sine_get_freq(void);
 float bldc_sine_get_tgt(void);
 float bldc_sine_get_amp(void);

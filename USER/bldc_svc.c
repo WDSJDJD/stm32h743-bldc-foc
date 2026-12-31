@@ -290,17 +290,46 @@ static volatile uint32_t s_sine_tick_cnt;
  * 控制频率 25kHz（与 PWM 同频，每个 PWM 周期更新一次）。
  *
  * PI 参数按电机参数设计（Kp = L·ωc, Ki = R·ωc）：
- *   R = 0.013 Ω，L ≈ 5µH（低感电机），带宽 ωc = 2π×500Hz
- *   Kp = 5e-6 × 3142 = 0.0157 V/A
- *   Ki = 0.013 × 3142 = 40.8 V/(A·s)
+ *   R = 0.013 Ω，L ≈ 5µH（低感电机）
+ *   Kp = 5e-6 × ωc
+ *   Ki = 0.013 × ωc
  * 再归一化到母线电压（输出 0~1 = 0~Vbus），电流用 mA：
- *   Kp_n = 0.0157/24/1000 = 6.545e-7
- *   Ki_n = 40.8/24/1000   = 1.7017e-3
+ *   Kp_n = Kp/24/1000
+ *   Ki_n = Ki/24/1000
  *
- * 带宽只取 500Hz 是刻意的：先保证稳定，后面再往上调。 */
+ * ---- 带宽演进 ----
+ *
+ *   ωc = 500Hz（初版，求稳）
+ *     Kp_n = 6.545e-7   Ki_n = 1.7017e-3
+ *     够用，但 id 残差拉不干净（±200mA），因为 PI 跟不上角度误差的变化
+ *
+ * ---- 带宽实测扫描（2026-12-31，1200rpm 下的扇区 iq 起伏）----
+ *
+ *   ωc      扇区iq起伏      id峰峰（600/1200/1800/2400/3000 rpm）
+ *   500Hz   4.5~5.8%        815 / 1004 / 1982 / 1707 / 3320
+ *   1000Hz  3.6~4.9%        230 /  717 / 1325 / 1744 / 2732
+ *   1500Hz  3.0~3.6%        273 /  515 /  959 / 1789 / 1649
+ *   2000Hz  1.2~1.7%  ★     253 /  422 /  654 /  551 / 1640
+ *   2500Hz  完全失效（转速 0，启动不了）
+ *
+ *   结论：**2000Hz 是最优**，比 500Hz 的扇区起伏好 3 倍多。
+ *
+ *   2500Hz 失效的原因：它正好是 PWM 频率的 1/10（经验上限）。
+ *   采样延迟（ADC 转换 + 计算 + 下一个周期才生效）贡献的相位滞后，
+ *   在 2500Hz 时已经吃掉全部相位裕度，环路自激振荡。
+ *   按"PWM/10 上限"卡着调是不安全的，**留一倍余量更稳妥**。
+ *
+ *   为什么提高带宽能减小 id 残差：
+ *   角度误差让 id 出现偏差，PI 越快就能越快把它拉回 0，
+ *   所以稳态残差 ∝ 1/带宽。
+ *
+ *   为什么没有放大采样噪声（担心的风险没发生）：
+ *   电流采样是 25kHz 同步采样，噪声是宽带的但 PI 的输出经过
+ *   占空比限幅 + 电机电感（5µH）天然低通，实际 iq 峰峰反而变小了
+ *   （2000Hz: 165~425mA，500Hz: 230~966mA）。 */
 
-#define FOC_KP          6.545e-7f   /* 归一化电压 / mA */
-#define FOC_KI          1.7017e-3f  /* 归一化电压 / (mA·s) */
+#define FOC_KP          2.618e-6f   /* 归一化电压 / mA      （ωc = 2000Hz，实测最优）*/
+#define FOC_KI          6.808e-3f   /* 归一化电压 / (mA·s)  （ωc = 2000Hz，实测最优）*/
 #define FOC_V_MAX       0.45f       /* 输出电压限幅（占 Vbus 比例），留余量 */
 #define FOC_DT          4.0e-5f     /* 控制周期 = 1/25kHz */
 #define FOC_IQ_RAMP     20.0f       /* 参考电流斜坡 mA/ms，防止阶跃冲击 */
@@ -644,6 +673,211 @@ static volatile bool     s_hall_dt_rec;
 static uint32_t          s_hall_dt_start_ms;
 
 #define HALL_DT_TIMEOUT_MS    800U
+
+/* ---- 按电角度分桶统计 iq（转矩脉动前馈的标定用）----
+ *
+ * 为什么 !TBQ 不够：
+ *   !TBQ 按"霍尔扇区"分组，只有 6 个桶，看到的是扇区**平均**转矩。
+ *   它证明各扇区之间存在差异（1 倍频），但看不到扇区**内部**的变化。
+ *   6 倍频脉动（每 60° 一次）在扇区平均里会被抹平。
+ *
+ * 做法：把 0~360° 分成 60 个桶（每桶 6°），在 25kHz 中断里按当前 θ
+ * 把 iq 累加到对应桶。攒够样本后每桶求平均，就得到 iq(θ) 曲线。
+ *
+ * 采样密度：1200rpm 时电频率 140Hz，每 6° 停留约 119µs ≈ 3 个 PWM 周期。
+ * 攒 100 个电周期（约 0.7 秒）就有每桶约 300 个样本，噪声降 17 倍。
+ *
+ * 得到 iq(θ) 之后，前馈补偿量 = -(iq(θ) - mean(iq))，
+ * 叠加到 iq_ref 上就能抵消转矩脉动。
+ *
+ * 内存：60 × (4 + 2) = 360 字节。 */
+
+static int32_t  s_tq_sum[TQ_BUCKETS];
+static int32_t  s_tq_sum_id[TQ_BUCKETS];   /* 同时统计 id：用来判断脉动是'转矩需求'还是'角度误差投影' */
+static uint16_t s_tq_cnt[TQ_BUCKETS];
+static volatile uint32_t s_tq_total;
+static volatile bool     s_tq_rec;
+
+void bldc_tq_stat_start(void)
+{
+    uint8_t i;
+
+    for (i = 0U; i < TQ_BUCKETS; i++)
+    {
+        s_tq_sum[i]    = 0;
+        s_tq_sum_id[i] = 0;
+        s_tq_cnt[i]    = 0U;
+    }
+
+    s_tq_total = 0U;
+    s_tq_rec   = true;
+}
+
+void bldc_tq_stat_stop(void)
+{
+    s_tq_rec = false;
+}
+
+bool bldc_tq_stat_busy(void)     { return s_tq_rec; }
+uint32_t bldc_tq_stat_total(void){ return s_tq_total; }
+
+/* 读一个桶的平均 iq 和样本数。返回 false 表示索引越界或该桶无样本。 */
+bool bldc_tq_stat_get(uint8_t idx, int32_t *avg, uint16_t *cnt)
+{
+    if (idx >= TQ_BUCKETS)
+    {
+        return false;
+    }
+
+    *cnt = s_tq_cnt[idx];
+    *avg = (s_tq_cnt[idx] > 0U) ? (s_tq_sum[idx] / (int32_t)s_tq_cnt[idx]) : 0;
+
+    return (s_tq_cnt[idx] > 0U);
+}
+
+/* 同上，返回 id 均值 */
+bool bldc_tq_stat_get_id(uint8_t idx, int32_t *avg, uint16_t *cnt)
+{
+    if (idx >= TQ_BUCKETS)
+    {
+        return false;
+    }
+
+    *cnt = s_tq_cnt[idx];
+    *avg = (s_tq_cnt[idx] > 0U) ? (s_tq_sum_id[idx] / (int32_t)s_tq_cnt[idx]) : 0;
+
+    return (s_tq_cnt[idx] > 0U);
+}
+
+/* 在 25kHz 中断里调用：按当前电角度把 iq 累加到 6° 的桶里 */
+void bldc_tq_stat_sample(float theta_deg, float iq_ma, float id_ma)
+{
+    uint8_t b;
+    int32_t v;
+
+    if (!s_tq_rec)
+    {
+        return;
+    }
+
+    /* θ 归一化到 0~360，映射到桶号 */
+    while (theta_deg >= 360.0f) { theta_deg -= 360.0f; }
+    while (theta_deg < 0.0f)    { theta_deg += 360.0f; }
+
+    b = (uint8_t)(theta_deg * (float)TQ_BUCKETS / 360.0f);
+    if (b >= TQ_BUCKETS)
+    {
+        b = TQ_BUCKETS - 1U;
+    }
+
+    v = (int32_t)iq_ma;
+    if (v >  200000) { v =  200000; }
+    if (v < -200000) { v = -200000; }
+
+    s_tq_sum[b] += v;
+
+    v = (int32_t)id_ma;
+    if (v >  200000) { v =  200000; }
+    if (v < -200000) { v = -200000; }
+    s_tq_sum_id[b] += v;
+
+    if (s_tq_cnt[b] < 65535U)
+    {
+        ++s_tq_cnt[b];
+    }
+
+    ++s_tq_total;
+
+    /* 样本够了自动停，避免一直占用中断时间 */
+    if (s_tq_total >= 400000UL)
+    {
+        s_tq_rec = false;
+    }
+}
+/* ---- 转矩脉动前馈补偿 ----
+ *
+ * 思路：!TQP 标定出的 iq(θ) 曲线说明"某些角度需要更多电流才能维持转速"。
+ * 转速环的带宽只有几赫兹，追不上 1050Hz 的 6 倍频脉动，所以那些角度
+ * 转速会掉一点点 —— 听起来就是舌声。
+ *
+ * 前馈：按 θ 查表，提前把电流加进去，转速就不用掉了。
+ *
+ * 补偿量 = gain × comp[θ]，comp 由标定数据填入：
+ *   comp[i] = iq[θ] - mean(iq)
+ * 即"该角度比平均多需要多少电流"。
+ *
+ * gain 从 1.0 开始试。如果过补偿（脉动反向变大），把 gain 减小；
+ * 如果补偿不足，加大。这和"角度自校正"不同 —— 补偿表是固定的前馈，
+ * 不构成闭环，不会像上次那样正反馈发散。
+ *
+ * 查表用线性插值（60 点，每 6° 一个），避免台阶。 */
+static float s_tq_comp[TQ_COMP_LEN];
+static float s_tq_comp_gain = 1.0f;
+static volatile bool s_tq_comp_on;
+
+void bldc_tq_comp_set(uint8_t idx, float ma)
+{
+    if (idx < TQ_COMP_LEN)
+    {
+        s_tq_comp[idx] = ma;
+    }
+}
+
+void bldc_tq_comp_gain(float g)
+{
+    if (g < 0.0f)  { g = 0.0f; }
+    if (g > 3.0f)  { g = 3.0f; }
+
+    s_tq_comp_gain = g;
+}
+
+void bldc_tq_comp_enable(bool on)
+{
+    s_tq_comp_on = on;
+}
+
+void bldc_tq_comp_clear(void)
+{
+    uint8_t i;
+
+    for (i = 0U; i < TQ_COMP_LEN; i++)
+    {
+        s_tq_comp[i] = 0.0f;
+    }
+}
+
+bool  bldc_tq_comp_is_on(void)     { return s_tq_comp_on; }
+float bldc_tq_comp_gain_get(void)  { return s_tq_comp_gain; }
+
+/* 按角度查补偿量（线性插值）。返回 mA。 */
+float bldc_tq_comp_ma(float theta_deg)
+{
+    float pos;
+    float frac;
+    int   i0;
+    int   i1;
+
+    if (!s_tq_comp_on)
+    {
+        return 0.0f;
+    }
+
+    while (theta_deg >= 360.0f) { theta_deg -= 360.0f; }
+    while (theta_deg < 0.0f)    { theta_deg += 360.0f; }
+
+    pos = theta_deg * (float)TQ_COMP_LEN / 360.0f;
+
+    i0 = (int)pos;
+    if (i0 >= (int)TQ_COMP_LEN) { i0 = (int)TQ_COMP_LEN - 1; }
+
+    frac = pos - (float)i0;
+
+    i1 = i0 + 1;
+    if (i1 >= (int)TQ_COMP_LEN) { i1 = 0; }
+
+    return ((s_tq_comp[i0] * (1.0f - frac)) + (s_tq_comp[i1] * frac))
+           * s_tq_comp_gain;
+}
 
 /* ---- 按扇区统计转矩电流（诊断 1 倍频脉动）----
  *
@@ -3299,6 +3533,11 @@ static void bldc_foc_update_theta(void)
             while (theta < 0.0f)    { theta += 360.0f; }
 
             s_foc_theta = theta;
+
+            /* 转矩脉动标定：按 θ 把当前 iq 累加到 6° 的桶里。
+             * 放在角度确定之后、电流环之前，用的是上一拍的 iq 实测值
+             * （差一拍对 6° 的分桶没有影响）。 */
+            bldc_tq_stat_sample(theta, s_foc_iq_filt, s_foc_id_filt);
         }
     }
     else
@@ -3455,9 +3694,35 @@ static void bldc_foc_step(void)
         }
     }
 
-    /* ---- 4. PI 调节（标准位置式 + 抗饱和）---- */
-    ed = s_foc_id_ref - id;         /* d 轴参考恒为 0：不产生无效电流 */
-    eq = s_foc_iq_ref - iq;         /* q 轴 = 转矩电流 */
+    /* ---- 4. PI 调节（标准位置式 + 抗饱和）----
+     *
+     * ---- 转矩脉动前馈 ----
+     *
+     * 在参考值上叠加一个与电角度同步的补偿量，抵消 6 倍频转矩脉动
+     * （!TQP 实测 6 次谐波 45.9mA，是最强成分）。
+     *
+     * 为什么加在电流参考上而不是电压上：
+     *   转矩正比于 iq，直接在 iq 上补偿最直接。加在电压上还要经过
+     *   电机的电气时间常数（L/R = 5µH/0.013Ω = 385µs），相位会滞后。
+     *
+     * 为什么必须在 25kHz 这里算：
+     *   转速环每圈才跑一次（1200rpm 时 8.5ms），而 6 倍频脉动周期只有
+     *   0.95ms（1050Hz）—— 转速环根本看不到，也来不及。
+     *
+     * 补偿表是固定的前馈，不构成闭环，不会像角度自校正那样正反馈发散。 */
+    {
+        float iq_ref_eff = s_foc_iq_ref;
+
+        if (s_foc_hall_mode)
+        {
+            /* 用 s_foc_theta（全局，上面角度分支算完存下的），
+             * 不是局部的 theta —— 那个出了 if 块就没了 */
+            iq_ref_eff += bldc_tq_comp_ma(s_foc_theta);
+        }
+
+        ed = s_foc_id_ref - id;         /* d 轴参考恒为 0：不产生无效电流 */
+        eq = iq_ref_eff - iq;           /* q 轴 = 转矩电流（含脉动前馈）*/
+    }
 
     p_d = FOC_KP * ed;
     p_q = FOC_KP * eq;

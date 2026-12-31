@@ -885,6 +885,135 @@ static void comm_handle_line(const char *cmd)
         return;
     }
 
+    /* ---- !TCS,<idx>,<ma>：设置补偿表某一点（mA，带符号）---- */
+    if (strncmp(cmd, "TCS,", 4) == 0)
+    {
+        char *p2 = strchr(&cmd[4], ',');
+        long  ix = atol(&cmd[4]);
+        float mv = (p2 != 0) ? (float)atof(p2 + 1) : 0.0f;
+
+        if ((ix < 0) || (ix >= (long)TQ_COMP_LEN))
+        {
+            comm_print("#ERR,TCS_RANGE\r\n");
+            return;
+        }
+
+        bldc_tq_comp_set((uint8_t)ix, mv);
+
+        (void)snprintf(s_tx, sizeof(s_tx), "#OK,TCS,i=%ld,mA=%ld\r\n", ix, (long)mv);
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
+    /* ---- !TCG,<gain>：设置补偿增益（×10，即 10 = 1.0）---- */
+    if (strncmp(cmd, "TCG,", 4) == 0)
+    {
+        float g = (float)atof(&cmd[4]) * 0.1f;
+
+        bldc_tq_comp_gain(g);
+
+        (void)snprintf(s_tx, sizeof(s_tx), "#OK,TCG,gain=%ld\r\n", (long)(g * 10.0f));
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
+    /* ---- !TCE,<0|1>：使能/关闭前馈补偿 ---- */
+    if (strncmp(cmd, "TCE,", 4) == 0)
+    {
+        long en = atol(&cmd[4]);
+
+        bldc_tq_comp_enable(en != 0);
+
+        (void)snprintf(s_tx, sizeof(s_tx), "#OK,TCE,on=%ld\r\n", en);
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
+    /* ---- !TCC：清零补偿表 ---- */
+    if (strcmp(cmd, "TCC") == 0)
+    {
+        bldc_tq_comp_clear();
+        bldc_tq_comp_enable(false);
+        comm_print("#OK,TCC,cleared\r\n");
+        return;
+    }
+
+    /* ---- !TCQ：查补偿状态 ---- */
+    if (strcmp(cmd, "TCQ") == 0)
+    {
+        (void)snprintf(s_tx, sizeof(s_tx), "#OK,TCQ,on=%u,gain=%ld\r\n",
+                       bldc_tq_comp_is_on() ? 1U : 0U,
+                       (long)(bldc_tq_comp_gain_get() * 10.0f));
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
+    /* ---- !TQP：开始按电角度分桶统计 iq（转矩脉动标定）---- */
+    if (strcmp(cmd, "TQP") == 0)
+    {
+        bldc_tq_stat_start();
+        comm_print("#OK,TQP,rec\r\n");
+        return;
+    }
+
+    /* ---- !TQS：停止 ---- */
+    if (strcmp(cmd, "TQS") == 0)
+    {
+        bldc_tq_stat_stop();
+        (void)snprintf(s_tx, sizeof(s_tx), "#OK,TQS,n=%lu\r\n",
+                       (unsigned long)bldc_tq_stat_total());
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
+    /* ---- !TQL：查总样本数 ---- */
+    if (strcmp(cmd, "TQL") == 0)
+    {
+        (void)snprintf(s_tx, sizeof(s_tx), "#OK,TQL,n=%lu,busy=%u\r\n",
+                       (unsigned long)bldc_tq_stat_total(),
+                       bldc_tq_stat_busy() ? 1U : 0U);
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
+    /* ---- !TQG,<block>：读一块（20 个桶），格式 idx:avg:cnt ---- */
+    if (strncmp(cmd, "TQG,", 4) == 0)
+    {
+        uint8_t blk = (uint8_t)atol(&cmd[4]);
+        uint8_t lo  = (uint8_t)(blk * TQ_READ_PER);
+        uint8_t hi  = (uint8_t)(lo + TQ_READ_PER);
+        uint8_t i;
+        int     pos;
+
+        if (hi > TQ_BUCKETS) { hi = TQ_BUCKETS; }
+        if (lo >= hi)        { comm_print("#ERR,TQG_RANGE\r\n"); return; }
+
+        pos = snprintf(s_tx, sizeof(s_tx), "#OK,TQG,%u", (unsigned)blk);
+
+        for (i = lo; i < hi; i++)
+        {
+            int32_t  avg;
+            uint16_t cnt;
+
+            int32_t avgId;
+
+            (void)bldc_tq_stat_get(i, &avg, &cnt);
+            (void)bldc_tq_stat_get_id(i, &avgId, &cnt);
+
+            pos += snprintf(&s_tx[pos], sizeof(s_tx) - (size_t)pos,
+                            ",%u:%ld:%ld:%u", (unsigned)i, (long)avg, (long)avgId, (unsigned)cnt);
+
+            if (pos >= (int)sizeof(s_tx) - 32)
+            {
+                break;
+            }
+        }
+
+        (void)snprintf(&s_tx[pos], sizeof(s_tx) - (size_t)pos, "\r\n");
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
     /* ---- !AOF,<step>,<deg10>：设置某扇区的角度微调（闭环自校正用）---- */
     if (strncmp(cmd, "AOF,", 4) == 0)
     {
@@ -998,7 +1127,7 @@ static void comm_handle_line(const char *cmd)
             pos += snprintf(&s_tx[pos], sizeof(s_tx) - (size_t)pos,
                             ",%d,%d,%d", (int)a, (int)b, (int)c);
 
-            if (pos >= (int)sizeof(s_tx) - 24)
+            if (pos >= (int)sizeof(s_tx) - 32)
             {
                 break;      /* 缓冲快满，下一块再继续 */
             }
