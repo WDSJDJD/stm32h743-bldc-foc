@@ -1593,13 +1593,13 @@ void bldc_tick_1ms(void)
     bldc_autocal_tick();
 
     /* 故障自动恢复 */
-    bsp_bb_mark(2001U, (int32_t)s_state, (int32_t)s_fault_code, 0);
+    bsp_bb_mark(2001U, (int32_t)s_state, (int32_t)s_fault_code, (int32_t)s_hall_edges);
     bldc_areset_tick();
-    bsp_bb_mark(2002U, (int32_t)s_state, 0, 0);
+    bsp_bb_mark(2002U, (int32_t)s_state, (int32_t)s_start_state, 0);
 
     /* 按扇区统计 iq（诊断 1 倍频脉动）—— 实现搬到 bldc_diag.c */
     bldc_diag_tbq_sample(s_foc_iq_filt, s_foc_id_filt, hal_hall_step());
-    bsp_bb_mark(2003U, 0, 0, 0);
+    bsp_bb_mark(2003U, (int32_t)s_state, (int32_t)s_manual_mode, (int32_t)hal_hall_step());
 
     /* ---- 手工模式：完全接管输出，不读霍尔 ----
      *
@@ -1686,6 +1686,7 @@ void bldc_tick_1ms(void)
         break;
 
     case BLDC_STATE_OPENLOOP:
+        bsp_bb_mark(3002U, (int32_t)s_ol_step, (int32_t)s_ol_interval_ms, (int32_t)s_hall_edges);
         /* ---- 开环强制推进：不依赖霍尔，按固定节拍一步步换 ----
          *
          * 递减方向推进（7→6→5→...）和本板的霍尔正序一致。 */
