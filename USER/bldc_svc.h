@@ -284,6 +284,14 @@ uint8_t  bldc_hall_dt_step_get(uint8_t idx);   /* 该间隔对应的扇区号 1~
 
 /* ---- 按扇区统计 iq（诊断 1 倍频脉动）----
  * 如果 6 个扇区的平均 iq 差异 >2%，说明存在扇区级转矩不均。 */
+/* ---- 内部接口：bldc_svc.c 往诊断模块喂数据 ----
+ * 波形采样：10kHz 节拍里每拍调一次（自己读 ADC）
+ * 霍尔间隔：边沿处理里调一次 */
+void     bldc_diag_wave_sample(void);
+void     bldc_diag_tbq_sample(float iq_ma, float id_ma, uint8_t hall_step);
+void     bldc_diag_hall_dt_record(uint32_t dt_us, uint8_t prev_step);
+
+/* ---- 按扇区统计 iq（诊断 1 倍频脉动）---- */
 bool     bldc_tbq_start(void);
 bool     bldc_tbq_busy(void);
 uint16_t bldc_tbq_len(void);
