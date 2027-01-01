@@ -492,7 +492,23 @@ static volatile uint32_t s_sine_tick_cnt;
  * 所以起步必须用大电流（SPEED_IQ_STARTUP），但只要转子动起来，
  * 维持转动就不需要那么大 —— 立刻降到 SPEED_IQ_RUN（见 start_tick）。
  * 这就是"起步有力、加速平顺"的来源，而不是一直用 6000mA 猛推。 */
-#define SPEED_IQ_STARTUP     5200.0f    /* 起步电流（实测临界 4500~6000，取中偏上）*/
+#define SPEED_IQ_STARTUP     5200.0f    /* 正转起步电流（实测临界 4500~6000）*/
+
+/* ---- 反转专用的启动参数 ----
+ *
+ * 实测：反转时同样的 5200mA 推不动转子（ed 恒为 1、er=0），而正转每次都行。
+ * 怀疑反方向的磁路/齿槽不对称，静摩擦更大、死点更深。
+ *
+ * 对策：
+ *   · 起步电流加大到 6500mA（接近 FOC_IQ_MAX 的一半，仍有保护余量）
+ *   · 开环拖动时间加长到 1600ms（多扫几圈，增加扫出死点的机会）
+ *   · 加速斜率放缓到 40000°/s²（慢一点，转子更容易跟住）*/
+#define SPEED_IQ_STARTUP_REV 6500.0f
+#define FOC_START_OPENLOOP_MS_REV  1600U
+#define FOC_START_ACCEL_REV  40000.0f
+
+/* 按当前方向取起步电流（定义在 s_dir 声明之后）*/
+static float bldc_start_iq(void);
 /* ---- 转起来之后的保持电流 ----
  *
  * ⚠️ 不能写死一个值。原来固定 2600mA，对 5000rpm 刚好，
@@ -687,7 +703,23 @@ static uint32_t s_speed_last_ms;
 
 static volatile bool  s_foc_on;             /* 电流环是否在跑 */
 static volatile float s_foc_theta;          /* 电流环使用的电角度（度） */
-static int8_t         s_dir = 1;            /* 转向：+1 正转，-1 反转 */
+static int8_t         s_dir = 1;            /* 转向设定：+1 正转，-1 反转 */
+
+/* ---- 实际转向检测（从霍尔 step 序列）----
+ *
+ * 闭环时 θ 必须跟随转子的**真实**方向，不能靠 s_dir 假设。
+ * 霍尔 step 序列：正转递减（6→5→4），反转递增（1→2→3）。
+ *
+ * ⚠️ 这是反转能工作的前提：
+ *   之前只用 s_dir 决定插值方向，结果闭环后 θ 由霍尔驱动，
+ *   而"反向插值"和"实际正转"矛盾 → 转矩被抵消 → 转子原地抖。 */
+static int8_t         s_hall_dir = -1;      /* -1 正转(step递减), +1 反转(step递增) */
+static uint8_t        s_hall_dir_prev;      /* 上一次的霍尔 step（判方向用）*/
+
+static float bldc_start_iq(void)
+{
+    return (s_dir < 0) ? SPEED_IQ_STARTUP_REV : SPEED_IQ_STARTUP;
+}
 static volatile float s_foc_omega;          /* 当前角速度（度/秒，实际值） */
 static volatile float s_foc_omega_tgt;      /* 目标角速度（度/秒） */
 static bool           s_foc_theta_fixed;    /* true = 角度固定不转（标定用） */
@@ -1974,6 +2006,31 @@ uint8_t bldc_debug_offset_get(void)
  *
  * 开销：只有 s_wave_rec 为真时才读 ADC，平时零开销。
  * 读 ADC 有竞态校验（读两次比对），和 bldc_foc_step 里的读互不影响。 */
+/* 从霍尔 step 变化判断实际转向。由 bldc_hall_tick_10k 在边沿处调用。 */
+void bldc_update_hall_dir(uint8_t hs)
+{
+    if ((hs < 1U) || (hs > 6U))
+    {
+        return;
+    }
+
+    if (s_hall_dir_prev >= 1U && s_hall_dir_prev <= 6U && (hs != s_hall_dir_prev))
+    {
+        int8_t d = (int8_t)hs - (int8_t)s_hall_dir_prev;
+
+        if ((d == 1) || (d == -5))
+        {
+            s_hall_dir = 1;         /* 递增 → 反转 */
+        }
+        else if ((d == -1) || (d == 5))
+        {
+            s_hall_dir = -1;        /* 递减 → 正转 */
+        }
+    }
+
+    s_hall_dir_prev = hs;
+}
+
 void bldc_hall_tick_10k(void)
 {
     uint8_t  hall = hal_hall_step();
@@ -2518,7 +2575,7 @@ bool bldc_autocal_start(float rpm)
     /* 发起启动：这里传的是**电流**不是转速（历史 bug：
      * 原来写 bldc_start_foc(rpm)，800rpm 就变成 800mA，根本拖不动转子）。
      * 转速目标由后面的 !START 流程 / 转速环负责。 */
-    (void)bldc_start_foc(SPEED_IQ_STARTUP);
+    (void)bldc_start_foc(bldc_start_iq());
 
     return true;
 }
@@ -2798,7 +2855,7 @@ void bldc_areset_tick(void)
 
     /* 同样注意：bldc_start_foc 的参数是**电流**，不是转速。
      * 转速目标由转速环恢复（s_speed_rpm_tgt 在跳闸时没被清）。 */
-    (void)bldc_start_foc(SPEED_IQ_STARTUP);
+    (void)bldc_start_foc(bldc_start_iq());
 }
 
 /* ---- 转向控制 ----
@@ -3026,7 +3083,7 @@ bool bldc_foc_start(float iq_ref_ma, float theta_deg, bool theta_fixed)
 
     s_foc_id_ref     = 0.0f;            /* Id = 0：不产生无效电流 */
     s_foc_iq_ref     = 0.0f;            /* 从 0 开始斜坡上去 */
-    s_foc_iq_ref_tgt = iq_ref_ma;       /* iq 不取负：转矩方向由 theta 反向保证 */
+    s_foc_iq_ref_tgt = iq_ref_ma;   /* 开环：iq 不取负（磁场已由 ω 反向）*/
     s_foc_integ_vd   = 0.0f;
     s_foc_integ_vq   = 0.0f;
     s_foc_vd         = 0.0f;
@@ -3058,28 +3115,28 @@ void bldc_foc_set_iq(float iq_ref_ma)
     if (iq_ref_ma < -FOC_IQ_MAX_MA) { iq_ref_ma = -FOC_IQ_MAX_MA; }
     if (iq_ref_ma >  FOC_IQ_MAX_MA) { iq_ref_ma =  FOC_IQ_MAX_MA; }
 
-    /* ---- 转向：iq 取负 ----
+    /* ---- 转向：闭环阶段 iq 取负 ----
      *
      * FOC 的转矩来自"电流矢量超前转子磁场 90°"：
-     *   iq > 0 → 正方向转矩；iq < 0 → 反方向转矩。
+     *   iq > 0 → 沿转子角度增大的方向出转矩
+     *   iq < 0 → 沿转子角度减小的方向出转矩
      *
-     * 反转时角度仍正常跟踪转子位置（只是插值方向按 s_dir 走），
-     * 转矩方向由 iq 的符号决定。
+     * 闭环时 θ 由霍尔驱动、跟随转子真实方向（插值方向用 s_hall_dir 判定），
+     * 所以要从"跟随"变成"反向驱动"，只能靠 iq 取负。
      *
-     * ⚠️ 关键：iq **不取负**。
+     * ⚠️ 只在闭环阶段取负，开环阶段不取：
+     *   开环的磁场方向由 ω 决定（s_dir<0 时 θ 递减 = 磁场反着转），
+     *   这时 iq 必须是正的，转子才会被推向磁场前进的方向。
+     *   如果开环也取负 → 双重反转 → 互相抵消 → 5200mA 推不动转子
+     *   （实测 ed 恒为 1、er=0，然后看门狗复位）。
      *
-     *   转向完全由"θ 反向"实现（开环 θ 递减、闭环插值从扇区末端往前退）。
-     *   磁场反向旋转时，正的 iq 就已经产生反向转矩了。
-     *
-     *   如果同时把 iq 取负，就是**双重反转** —— 两个反向叠加互相抵消：
-     *   实测开环 5200mA 完全推不动转子（ed 一直是 1，er=0），
-     *   然后看门狗复位。这就是"反转起不来"的真正原因。
-     *
-     *   试过的其他方案：
-     *   · 交换 U/V 相映射 + 交换 ia/ib：霍尔 step 在 5↔6 抖、转子原地振动，
-     *     因为交换 U/V 在 Clarke/Park 里不是干净的对换，vα/vβ 与 iα/iβ
-     *     变换不一致，转矩被抵消。
-     *   · θ 反向 + iq 取负：双重反转，抵消，推不动。 */
+     * 所以两阶段符号相反，切换点在"开环→闭环"那一下，
+     * 那时转速还很低，转矩突变影响可以接受。 */
+    if (s_start_state == FOC_START_DONE)
+    {
+        iq_ref_ma *= (float)s_dir;
+    }
+
     s_foc_iq_ref_tgt = iq_ref_ma;
 }
 
@@ -3246,7 +3303,7 @@ static void bldc_start_tick(void)
      * 出开环时转子已经平稳转起来了，切闭环自然平滑。 */
     if (s_foc_omega_tgt < FOC_START_OMEGA_END)
     {
-        s_foc_omega_tgt += FOC_START_ACCEL * 0.001f;    /* 每 ms 加一点 */
+        s_foc_omega_tgt += (((s_dir < 0) ? FOC_START_ACCEL_REV : FOC_START_ACCEL) * 0.001f);    /* 每 ms 加一点 */
 
         if (s_foc_omega_tgt > FOC_START_OMEGA_END)
         {
@@ -3381,7 +3438,7 @@ static void bldc_start_tick(void)
     {
         /* 转子已经在跟着转了，立刻切闭环 */
     }
-    else if (s_start_ms >= FOC_START_OPENLOOP_MS)
+    else if (s_start_ms >= ((s_dir < 0) ? FOC_START_OPENLOOP_MS_REV : FOC_START_OPENLOOP_MS))
     {
         /* 超时了也照样切闭环。
          *
@@ -3687,7 +3744,7 @@ static void bldc_speed_tick(void)
             ++s_start_retry;
 
             /* 重走启动流程：开环 → 闭环 */
-            (void)bldc_start_foc(SPEED_IQ_STARTUP);
+            (void)bldc_start_foc(bldc_start_iq());
             s_speed_rpm_ramp  = 0.0f;
             s_speed_last_erpm = -1;
             s_speed_last_ms   = 0U;
@@ -3707,7 +3764,7 @@ static void bldc_speed_tick(void)
      * 如果启动斜坡已经走到顶，它就是 SPEED_IQ_STARTUP。 */
     if (rpm_now < SPEED_RPM_HANDOVER)
     {
-        float iq_hold = (s_start_iq_cur > 1.0f) ? s_start_iq_cur : SPEED_IQ_STARTUP;
+        float iq_hold = (s_start_iq_cur > 1.0f) ? s_start_iq_cur : bldc_start_iq();
 
         bldc_foc_set_iq(iq_hold);
         return;
@@ -3947,7 +4004,7 @@ bool bldc_start_speed(float rpm)
 
     /* 用足够大的初始电流把转子拖起来。
      * 不能直接给转速环输出 —— 零速时它看不到反馈，只会一直顶在限幅。 */
-    if (!bldc_start_foc(SPEED_IQ_STARTUP))
+    if (!bldc_start_foc(bldc_start_iq()))
     {
         s_speed_mode = false;
         return false;
@@ -4215,6 +4272,9 @@ static void bldc_foc_update_theta(void)
                 }
             }
 
+            /* 检测实际转向（从 step 序列）—— 闭环插值方向要用它 */
+            bldc_update_hall_dir(hs);
+
             s_foc_edge_us    = now;
             s_hall_last_step = hs;
         }
@@ -4280,7 +4340,7 @@ static void bldc_foc_update_theta(void)
                      *    这里只负责"角度要跟着转子的真实方向走"。
                      *    两者必须配合：只换相不改角度 → 转子反转但角度算反了，
                      *    实测起不来（转速 0）。 */
-                    if (s_dir < 0)
+                    if (s_hall_dir > 0)
                     {
                         theta = s_sector_start_deg[hs] + s_sector_width_deg[hs]
                               + s_angle_off[hs] - advance;
