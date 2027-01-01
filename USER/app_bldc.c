@@ -504,8 +504,8 @@ static volatile uint32_t s_sine_tick_cnt;
  *   · 开环拖动时间加长到 1600ms（多扫几圈，增加扫出死点的机会）
  *   · 加速斜率放缓到 40000°/s²（慢一点，转子更容易跟住）*/
 #define SPEED_IQ_STARTUP_REV 6500.0f
-#define FOC_START_OPENLOOP_MS_REV  1600U
-#define FOC_START_ACCEL_REV  40000.0f
+#define FOC_START_OPENLOOP_MS_REV  2400U
+#define FOC_START_ACCEL_REV  12000.0f
 
 /* 按当前方向取起步电流（定义在 s_dir 声明之后）*/
 static float bldc_start_iq(void);
@@ -3092,8 +3092,19 @@ bool bldc_foc_start(float iq_ref_ma, float theta_deg, bool theta_fixed)
     s_foc_iq         = 0.0f;
 
     s_foc_theta      = foc_wrap_deg(theta_deg);
-    s_foc_omega      = 0.0f;            /* 实际速度从 0 开始（软启动） */
-    s_foc_omega_tgt  = 0.0f;
+    /* ⚠️ 角速度不要从 0 软启动。
+     *
+     *   原来写 s_foc_omega = 0，靠 bldc_foc_step 里的 acc (200°/s²) 慢慢追。
+     *   但 0 → 400°/s 要 2 秒，而开环总共只有 900ms(正转)/1600ms(反转) ——
+     *   磁场几乎没转起来，只是"静止磁场 + 大电流把转子吸到某个位置"。
+     *
+     *   实测现象（反转启动）：step 序列先 1→3→4→5 递增一下，
+     *   然后就开始 5→4→3→2→1 递减（变成正转）——
+     *   用户看到的就是"先正转一下才反转"。
+     *
+     *   直接给起始角速度，磁场从第一拍就按这个速度转。 */
+    s_foc_omega      = FOC_START_OMEGA_START;
+    s_foc_omega_tgt  = FOC_START_OMEGA_START;
     s_foc_theta_fixed = theta_fixed;
     s_foc_hall_mode  = false;           /* 默认开环；!HALLON 打开霍尔闭环 */
 
