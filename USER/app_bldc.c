@@ -510,6 +510,10 @@ static volatile uint32_t s_sine_tick_cnt;
  * 低速时比反馈间隔（28ms）密，也不会欠采样。 */
 #define SPEED_PI_PERIOD_MS   2U
 
+/* 切闭环后的交接缓冲时长：这段时间冻结 PI，只用前馈
+ * （见 bldc_start_tick 的交接代码和 bldc_speed_tick 的输出部分）*/
+#define SPEED_HANDOVER_FREEZE_MS   150U
+
 #define SPEED_BOOT_RPM       500.0f     /* 启动阶段的目标转速 */
 #define SPEED_BOOT_SETTLE_MS 250U       /* 在这个转速稳定多久后切最终目标 */
 
@@ -647,6 +651,7 @@ static float s_speed_rpm_ramp;          /* 经过斜坡限制后的目标（PI �
 static float s_speed_integ;             /* 转速环积分（单位 mA）*/
 static uint32_t s_speed_integ_ms;       /* 上次积分时刻（算真实 dt 用）*/
 static float    s_speed_iq_out;          /* 上一拍的 iq 输出（变化率限制用）*/
+static uint16_t s_handover_ms;           /* 交接缓冲剩余毫秒（>0 时冻结 PI）*/
 static volatile float s_speed_rpm_now;  /* 实测机械转速（给上位机看）*/
 
 /* ---- 启动自恢复 ----
@@ -716,6 +721,7 @@ static void bldc_start_tick(void);
 
 /* 转速环（定义在后面，前向声明供 1ms 节拍调用） */
 static void bldc_speed_tick(void);
+static float bldc_speed_ff_ma(float rpm);
 static void bldc_autocal_sample(uint8_t prev_step, uint32_t dt_us);
 
 static volatile float s_foc_vd;             /* d 轴输出电压（归一化） */
@@ -3069,6 +3075,8 @@ bool bldc_start_foc(float iq_ma)
     s_start_iq_tgt = iq_ma;
     s_start_iq_cur = SPEED_IQ_START_MIN;
 
+    /* 降流状态复位（见 bldc_start_tick 里的"转子一动就降流"）*/
+
     if (s_start_iq_cur > s_start_iq_tgt)
     {
         s_start_iq_cur = s_start_iq_tgt;
@@ -3154,6 +3162,21 @@ static void bldc_start_tick(void)
     }
 
     edges = s_hall_edges - s_start_edge_ref;
+
+    /* ===== 2027-01-01: the "drop current as soon as rotor moves" block =====
+     * was removed again: it made starts fail (rotor never spun up).
+     *
+     * What happened: current was reduced to the hold value after 1 hall edge,
+     * then the 150ms rescue timer fired (low speed means >150ms between
+     * edges), restores the start current, which then triggered another
+     * reduction - an endless reduce/rescue loop. Measured: 500..5000rpm all
+     * failed to start.
+     *
+     * The 656ms spent at full start current before the rotor moves is the
+     * time needed for the rotating field to sweep past the dead point.
+     * It cannot be shortened, so the overshoot it causes is unavoidable.
+     * Overshoot is already much better than before (795 -> 638 rpm at 500rpm
+     * target) thanks to the slew limiter and handover freeze. */
 
     /* ---- 转子真的转起来了，才把电流目标降下来 ----
      *
@@ -3275,6 +3298,27 @@ static void bldc_start_tick(void)
     s_speed_last_erpm = bldc_erpm();
     s_speed_last_ms   = bsp_time_ms();
 
+    /* ---- 交接缓冲：前 150ms 只给前馈，冻结 PI ----
+     *
+     * 问题：500rpm 起步时开环把转速推到 600+（超出目标 20%），
+     * 转速环一接管就看到"正误差 500-600 = -100"，P 项立刻给 -400mA 刹车，
+     * 加上积分又在负向累积，iq 一路砍到 400mA，转速掉到 448 再往回拉 ——
+     * 这就是用户听到的那一下顿挫。
+     *
+     * 但那个"超调"其实是开环阶段 5200mA 的惯性，不是稳态偏差。
+     * 正确做法是让它靠惯性和摩擦自然泄掉，而不是一脚刹车。
+     *
+     * 所以切闭环后先"冻结"P 和 I 共 150ms，这段时间：
+     *   - 输出 = 前馈值（该转速的稳态需求）
+     *   - slew limiter 照常工作，电流平滑降到前馈值
+     *   - P/I 不参与，不会因为瞬时超调而反向用力
+     * 150ms 后转子惯性基本释放完，再让完整 PI 接管。
+     *
+     * 为什么是 150ms：
+     *   太短（50ms）盖不住超调峰值；太长（300ms）会让转速漂移没纠正。
+     *   实测 150ms 后转速已经落回目标附近。 */
+    s_handover_ms = SPEED_HANDOVER_FREEZE_MS;
+
     /* ---- 前馈预置 ----
      *
      * 接管瞬间误差是 0，如果积分也为 0，PI 输出就是 0 —— 电机立刻失去
@@ -3328,6 +3372,7 @@ foc_start_state_t bldc_start_state(void)
  *   所以 3000rpm 实际冲到 3870（偏差 +29%，实测过）。
  *
  * 现在按两段线性拟合，拐点取实测最低点 2700rpm。 */
+
 #define SPEED_FF_KNEE_RPM    2700.0f    /* U 形最低点 */
 #define SPEED_FF_KNEE_MA     1694.0f    /* 该转速下的电流需求 */
 
@@ -3383,6 +3428,12 @@ static void bldc_speed_tick(void)
     if (s_start_state != FOC_START_DONE)
     {
         return;
+    }
+
+    /* 交接缓冲倒数：切闭环后先冻结 PI 一段时间（见 bldc_start_tick）*/
+    if (s_handover_ms > 0U)
+    {
+        --s_handover_ms;
     }
 
     erpm = bldc_erpm();
@@ -3611,6 +3662,26 @@ static void bldc_speed_tick(void)
 
     out = bldc_speed_ff_ma(s_speed_rpm_ramp)
         + p_term + s_speed_integ;
+
+    /* ---- 交接缓冲期：只用前馈，冻结 PI ----
+     *
+     * 切闭环后的前 150ms，超调是开环惯性造成的，不是稳态偏差。
+     * 这时候让 PI 看到误差只会"反向用力"，把转速踩下去再拉回来。
+     *
+     * 这段时间直接用前馈值（该转速的稳态需求），配合 slew limiter
+     * 让电流平滑落下来，转子靠惯性和摩擦自然回到目标附近。
+     *
+     * s_handover_ms 由 bldc_speed_tick 开头每拍递减（见函数入口）。 */
+    if (s_handover_ms > 0U)
+    {
+        out = bldc_speed_ff_ma(rpm_now);
+
+        /* 缓冲期内也不允许输出比当前值高 —— 否则又变成加速 */
+        if (out > s_speed_iq_out)
+        {
+            out = s_speed_iq_out;
+        }
+    }
 
     /* ---- 加速期的电流下限（线性收尾，避免突变振荡）----
      *
