@@ -446,39 +446,39 @@
               <FilePath>../USER/hal_hall.c</FilePath>
             </File>
             <File>
-              <FileName>meas.c</FileName>
+              <FileName>alg_meas.c</FileName>
               <FileType>1</FileType>
-              <FilePath>../USER/meas.c</FilePath>
+              <FilePath>../USER/alg_meas.c</FilePath>
             </File>
             <File>
-              <FileName>comm.c</FileName>
+              <FileName>app_comm.c</FileName>
               <FileType>1</FileType>
-              <FilePath>../USER/comm.c</FilePath>
+              <FilePath>../USER/app_comm.c</FilePath>
             </File>
             <File>
-              <FileName>hal_motor_pwm.c</FileName>
+              <FileName>hal_pwm.c</FileName>
               <FileType>1</FileType>
-              <FilePath>../USER/hal_motor_pwm.c</FilePath>
+              <FilePath>../USER/hal_pwm.c</FilePath>
             </File>
             <File>
-              <FileName>bldc_svc.c</FileName>
+              <FileName>app_bldc.c</FileName>
               <FileType>1</FileType>
-              <FilePath>../USER/bldc_svc.c</FilePath>
+              <FilePath>../USER/app_bldc.c</FilePath>
             </File>
             <File>
-              <FileName>param.c</FileName>
+              <FileName>alg_param.c</FileName>
               <FileType>1</FileType>
-              <FilePath>../USER/param.c</FilePath>
+              <FilePath>../USER/alg_param.c</FilePath>
             </File>
             <File>
-              <FileName>bldc_diag.c</FileName>
+              <FileName>app_diag.c</FileName>
               <FileType>1</FileType>
-              <FilePath>../USER/bldc_diag.c</FilePath>
+              <FilePath>../USER/app_diag.c</FilePath>
             </File>
             <File>
-              <FileName>foc.c</FileName>
+              <FileName>alg_foc.c</FileName>
               <FileType>1</FileType>
-              <FilePath>../USER/foc.c</FilePath>
+              <FilePath>../USER/alg_foc.c</FilePath>
             </File>
           </Files>
         </Group>

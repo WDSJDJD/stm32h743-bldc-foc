@@ -26,9 +26,9 @@
 #include "bsp_board.h"
 #include "hal_adc.h"
 #include "hal_hall.h"
-#include "meas.h"
-#include "comm.h"
-#include "bldc_svc.h"
+#include "alg_meas.h"
+#include "app_comm.h"
+#include "app_bldc.h"
 
 /* -------------------------------------------------------------------------- */
 /* 私有变量                                                                    */

@@ -964,21 +964,56 @@ STM32_Programmer_CLI -c port=SWD mode=UR freq=1000 -w <hex> -v -rst
 
 ## 十三、文件结构
 
+**命名规则：用前缀标出层次**（2027-01-01 统一，之前是 `hal_` 前缀 + `bldc_svc` 后缀混用）：
+
+```
+app_  应用层    业务逻辑，依赖下面所有层
+alg_  算法层    纯计算/测量，不碰硬件寄存器
+hal_  硬件抽象  直接操作外设寄存器
+bsp_  板级支持  最底层（时钟、延时、节拍）
+```
+
+依赖方向严格单向（上层调下层，下层不知道上层存在）：
+
+```
+app_bldc.c  app_comm.c  app_diag.c     ← 应用层，可以互相调用
+        ↓
+alg_foc.c   alg_meas.c   alg_param.c   ← 算法层
+        ↓
+hal_adc.c   hal_hall.c   hal_pwm.c     ← 硬件层
+        ↓
+bsp_board.c                            ← 板级
+```
+
 ```
 222/
-  Core/Src/main.c          初始化 + 主循环 + 1ms 节拍回调
+  Core/Src/main.c           初始化 + 主循环 + 1ms 节拍回调
   USER/
-    bsp_board.c/h          DWT 微秒计时 + 1ms 节拍 + 回调注册
-    hal_adc.c/h            ADC+DMA（缓冲区固定 0x24008000，避开 .data）
-    hal_hall.c/h           霍尔读取，表 {0,5,3,4,1,6,2,0}
-    hal_motor_pwm.c/h      TIM1 三相互补 + DRV8323H 控制 + 25kHz 配置
-    meas.c/h               ADC → 物理量（VREF=3.28V）
-    foc.c/h                Clarke/Park/反Park/正弦调制
-    comm.c/h               UART4 寄存器级收发 + 协议解析
-    bldc_svc.c/h           状态机：六步/正弦/FOC + 保护 + 启动流程
+    bsp_board.c/h           DWT 微秒计时 + 1ms 节拍 + 回调注册
+    hal_adc.c/h             ADC+DMA（缓冲区固定 0x24008000，避开 .data）
+    hal_hall.c/h            霍尔读取，表 {0,5,3,4,1,6,2,0}
+    hal_pwm.c/h             TIM1 三相互补 + DRV8323H 控制 + 25kHz 配置
+    alg_meas.c/h            ADC → 物理量（VREF=3.2265V）
+    alg_foc.c/h             Clarke/Park/反Park/SVPWM
+    alg_param.c/h           Flash 参数持久化（Bank2 Sector7 + CRC32）
+    app_comm.c/h            UART4 收发 + 协议解析（80+ 条命令）
+    app_bldc.c/h            状态机：FOC + 转速环 + 保护 + 启动流程
+    app_diag.c/h            诊断：波形记录、转矩统计、霍尔间隔记录
   host/
-    foc_console.html       ★ 上位机（浏览器直连串口，无依赖）
+    foc_console.html        ★ 上位机（浏览器直连串口，无依赖）
 ```
+
+**为什么这样分**
+
+- `alg_` 层不懂硬件：`alg_foc.c` 只做数学变换，输入输出都是浮点数。
+  这样换芯片不用动它，也能单独写单元测试。
+- `hal_` 层不懂业务：`hal_pwm.c` 只会"把三路占空比写进 CCR"，
+  不知道为什么是这个值。
+- `app_` 层不懂寄存器：`app_bldc.c` 调 `hal_pwm_set_duty()`，
+  不关心 TIM1 的 ARR 是多少。
+
+**唯一的例外**：`app_bldc.c` 里的保护逻辑直接调了 `hal_drv8323_fault()`，
+因为"驱动器报故障"这件事没有抽象的必要（就一个引脚）。
 
 ### 上位机实现要点
 
