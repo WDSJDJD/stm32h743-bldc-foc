@@ -3026,7 +3026,7 @@ bool bldc_foc_start(float iq_ref_ma, float theta_deg, bool theta_fixed)
 
     s_foc_id_ref     = 0.0f;            /* Id = 0：不产生无效电流 */
     s_foc_iq_ref     = 0.0f;            /* 从 0 开始斜坡上去 */
-    s_foc_iq_ref_tgt = iq_ref_ma * (float)s_dir;   /* 开环也要按方向（iq 取负）*/
+    s_foc_iq_ref_tgt = iq_ref_ma;       /* iq 不取负：转矩方向由 theta 反向保证 */
     s_foc_integ_vd   = 0.0f;
     s_foc_integ_vq   = 0.0f;
     s_foc_vd         = 0.0f;
@@ -3066,16 +3066,20 @@ void bldc_foc_set_iq(float iq_ref_ma)
      * 反转时角度仍正常跟踪转子位置（只是插值方向按 s_dir 走），
      * 转矩方向由 iq 的符号决定。
      *
-     * ⚠️ 试过用"交换 U/V 相映射 + 交换 ia/ib 采样"来实现反转
-     *    （想让 FOC 完全不用改，等效于物理换线）。失败：
-     *    反转时霍尔 step 在 5↔6 之间来回跳、转子原地抖动、
-     *    假转速 63rpm、iq 饱和 5200 也推不动。
-     *    说明交换 U/V 在 Clarke/Park 里不是干净的对换，
-     *    vα/vβ 和 iα/iβ 的变换不一致，转矩被抵消。
+     * ⚠️ 关键：iq **不取负**。
      *
-     *    实测只有"theta 反向 + iq 取负"这套能真正转起来（502rpm）。 */
-    iq_ref_ma *= (float)s_dir;
-
+     *   转向完全由"θ 反向"实现（开环 θ 递减、闭环插值从扇区末端往前退）。
+     *   磁场反向旋转时，正的 iq 就已经产生反向转矩了。
+     *
+     *   如果同时把 iq 取负，就是**双重反转** —— 两个反向叠加互相抵消：
+     *   实测开环 5200mA 完全推不动转子（ed 一直是 1，er=0），
+     *   然后看门狗复位。这就是"反转起不来"的真正原因。
+     *
+     *   试过的其他方案：
+     *   · 交换 U/V 相映射 + 交换 ia/ib：霍尔 step 在 5↔6 抖、转子原地振动，
+     *     因为交换 U/V 在 Clarke/Park 里不是干净的对换，vα/vβ 与 iα/iβ
+     *     变换不一致，转矩被抵消。
+     *   · θ 反向 + iq 取负：双重反转，抵消，推不动。 */
     s_foc_iq_ref_tgt = iq_ref_ma;
 }
 
