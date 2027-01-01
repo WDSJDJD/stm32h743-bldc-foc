@@ -2821,8 +2821,6 @@ bool bldc_set_dir(int8_t dir)
      * FOC 的 theta / iq / 转速环全部不动 —— 反转的控制逻辑和正转完全一样。 */
     s_dir = (dir == 0) ? (int8_t)1 : (int8_t)-1;
 
-    hal_mpwm_set_dir(s_dir);
-
     return true;
 }
 
@@ -3028,7 +3026,7 @@ bool bldc_foc_start(float iq_ref_ma, float theta_deg, bool theta_fixed)
 
     s_foc_id_ref     = 0.0f;            /* Id = 0：不产生无效电流 */
     s_foc_iq_ref     = 0.0f;            /* 从 0 开始斜坡上去 */
-    s_foc_iq_ref_tgt = iq_ref_ma;       /* 转向由 hal_pwm 的相交换处理，这里不用管 */
+    s_foc_iq_ref_tgt = iq_ref_ma * (float)s_dir;   /* 开环也要按方向（iq 取负）*/
     s_foc_integ_vd   = 0.0f;
     s_foc_integ_vq   = 0.0f;
     s_foc_vd         = 0.0f;
@@ -3060,8 +3058,24 @@ void bldc_foc_set_iq(float iq_ref_ma)
     if (iq_ref_ma < -FOC_IQ_MAX_MA) { iq_ref_ma = -FOC_IQ_MAX_MA; }
     if (iq_ref_ma >  FOC_IQ_MAX_MA) { iq_ref_ma =  FOC_IQ_MAX_MA; }
 
-    /* 转向在这里不处理 —— 由 hal_pwm.c 交换两相输出实现（见 hal_mpwm_set_dir）。
-     * 这样角度、iq、转速环全部保持和正转完全一样的逻辑。 */
+    /* ---- 转向：iq 取负 ----
+     *
+     * FOC 的转矩来自"电流矢量超前转子磁场 90°"：
+     *   iq > 0 → 正方向转矩；iq < 0 → 反方向转矩。
+     *
+     * 反转时角度仍正常跟踪转子位置（只是插值方向按 s_dir 走），
+     * 转矩方向由 iq 的符号决定。
+     *
+     * ⚠️ 试过用"交换 U/V 相映射 + 交换 ia/ib 采样"来实现反转
+     *    （想让 FOC 完全不用改，等效于物理换线）。失败：
+     *    反转时霍尔 step 在 5↔6 之间来回跳、转子原地抖动、
+     *    假转速 63rpm、iq 饱和 5200 也推不动。
+     *    说明交换 U/V 在 Clarke/Park 里不是干净的对换，
+     *    vα/vβ 和 iα/iβ 的变换不一致，转矩被抵消。
+     *
+     *    实测只有"theta 反向 + iq 取负"这套能真正转起来（502rpm）。 */
+    iq_ref_ma *= (float)s_dir;
+
     s_foc_iq_ref_tgt = iq_ref_ma;
 }
 
@@ -4322,7 +4336,7 @@ static void bldc_foc_update_theta(void)
         }
 
         /* 开环推进：按方向决定角度增减 */
-        s_foc_theta += s_foc_omega * FOC_DT;
+        s_foc_theta += ((float)s_dir * s_foc_omega * FOC_DT);
 
         while (s_foc_theta >= 360.0f) { s_foc_theta -= 360.0f; }
         while (s_foc_theta < 0.0f)    { s_foc_theta += 360.0f; }
@@ -4371,25 +4385,10 @@ static void bldc_foc_step(void)
      * 所以用基尔霍夫定律推算：星形接法下 ia + ib + ic = 0。 */
     ia = -(ib + ic);
 
-    /* ---- 反转：交换 ia 和 ib ----
-     *
-     * ⚠️ 这一步必须和 hal_pwm 的相交换**成对出现**。
-     *
-     *   只换 PWM 输出、不换采样的话：FOC 以为在驱动 U 相，
-     *   实际电流从 V 相出去 —— 电流环拿到的 ia/ib 和它输出的
-     *   不是同一组相，Clarke/Park 全算错。
-     *   实测那样反转完全起不来（转速 0）。
-     *
-     *   两者都换 = 等效于**把电机的两根相线对调**（物理换线）。
-     *   物理换线之后电机就是反转的，而控制代码一行都不用改 ——
-     *   所以 theta、iq、转速环全部保持原样，
-     *   反转的精度和平滑度天然等于正转。 */
-    if (s_dir < 0)
-    {
-        float tmp = ia;
-        ia = ib;
-        ib = tmp;
-    }
+    /* 采样不交换 —— 反转靠 theta 反向 + iq 取负实现（见 bldc_foc_set_iq）。
+     * 试过"交换 ia/ib + 交换 PWM 相映射"的物理等效方案：
+     * 反转时霍尔 step 在 5↔6 之间来回跳（转子原地抖动，假转速 63rpm），
+     * 说明交换 U/V 在 Clarke/Park 里不是干净的对换，转矩被抵消。 */
 
     /* ---- 1.5 快速过流保护（25kHz 级）----
      *
