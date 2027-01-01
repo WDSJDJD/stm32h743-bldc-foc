@@ -583,7 +583,7 @@ static volatile uint32_t s_sine_tick_cnt;
  *   宁可前馈偏小 + 靠反馈补，也不要偏大 —— 偏大是开环失控，偏小只是慢。
  *
  *   待标定：用转速环跑到稳态后读 ref 值反推真实关系，再修正这两个数。 */
-#define SPEED_FF_OFFSET_MA   1200.0f
+#define SPEED_FF_OFFSET_MA   1800.0f
 #define SPEED_FF_MA_PER_RPM  0.500f
 
 /* 低速 → 闭环的交接转速
@@ -646,6 +646,7 @@ static uint16_t s_boot_settle_ms;       /* 在低速稳住多久了 */
 static float s_speed_rpm_ramp;          /* 经过斜坡限制后的目标（PI 实际跟随的对象）*/
 static float s_speed_integ;             /* 转速环积分（单位 mA）*/
 static uint32_t s_speed_integ_ms;       /* 上次积分时刻（算真实 dt 用）*/
+static float    s_speed_iq_out;          /* 上一拍的 iq 输出（变化率限制用）*/
 static volatile float s_speed_rpm_now;  /* 实测机械转速（给上位机看）*/
 
 /* ---- 启动自恢复 ----
@@ -3194,46 +3195,23 @@ static void bldc_start_tick(void)
      *   这样无论冷热、无论目标高低，降流时机都自动合适。
      *
      *   边沿数 >= 6 作为兜底（转速读数还没建立时的保险）。 */
-    {
-        float rpm_now2  = (float)bldc_erpm() / BLDC_POLE_PAIRS;
-        float near_goal = (s_speed_rpm_tgt > 100.0f)
-                        ? (s_speed_rpm_tgt * 0.70f)
-                        : 350.0f;
-
-        /* ---- 抢救：降流之后转速又掉下去，说明降早了 ---- 
-         *
-         *   静摩擦是硬门槛：低于某个电流转子根本不动（本机约 4500mA）。
-         *   所以"降到维持电流"这件事一旦降早，转子会直接停住，
-         *   而维持电流（1900mA）又拖不动它 —— 从此再也起不来。
-         *
-         *   这在实际使用中表现为"按了启动电机不转"，很难受。
-         *
-         *   所以只要发现转速掉到目标 40% 以下、且已经降过流，
-         *   就把电流重新给回起步值。冷电机、热电机都能自己适配。 */
-        if ((s_start_iq_tgt < SPEED_IQ_STARTUP) && (rpm_now2 < (near_goal * 0.57f)))
-        {
-            s_start_iq_tgt = SPEED_IQ_STARTUP;
-        }
-
-        if (((edges >= 6U) || (rpm_now2 >= near_goal)) &&
-            (s_start_iq_tgt > SPEED_IQ_RUN_MIN))
-        {
-            /* 按目标转速估"维持这个转速大概要多少电流"，用前馈公式。
-             * 这样 500rpm 目标就给它 1900mA 左右，而不是一刀切 2600。 */
-            float rpm_goal = (s_speed_rpm_tgt > 100.0f) ? s_speed_rpm_tgt : 1000.0f;
-            float run_iq   = SPEED_FF_OFFSET_MA + (rpm_goal * SPEED_FF_MA_PER_RPM);
-
-            /* 低速时前馈公式偏低（摩擦占比大），给个下限；
-             * 高速时前馈可能偏大，给个上限。 */
-            if (run_iq < SPEED_IQ_RUN_MIN) { run_iq = SPEED_IQ_RUN_MIN; }
-            if (run_iq > SPEED_IQ_RUN_MAX) { run_iq = SPEED_IQ_RUN_MAX; }
-
-            if (s_start_iq_tgt > run_iq)
-            {
-                s_start_iq_tgt = run_iq;
-            }
-        }
-    }
+    /* ===== 2027-01-01: removed the iq-reduce + rescue block =====
+     *
+     * Reason: this code only ran during the open-loop start phase
+     * (bldc_start_tick returns immediately once closed-loop takes over).
+     * During open-loop the rotor is not really spinning yet, so
+     * "reduce current" and "rescue" kept fighting each other:
+     *   rpm reaches 70% of target -> reduce iq -> rotor slows down
+     *   -> rescue adds start current back -> overshoot again -> repeat.
+     * Measured iq jumping between 461 and 5222 mA. That was the
+     * root cause of the uneven acceleration.
+     *
+     * After switching to closed-loop, iq comes from bldc_speed_tick,
+     * so s_start_iq_tgt had no effect at all. The block was redundant.
+     *
+     * Now: open-loop keeps the start current, and when closed-loop takes
+     * over we seed the output with the present current (see the handover
+     * code below), then the speed loop plus slew limiter own it. */
 
     /* ---- 提前切换：转子跟上磁场就不用再等了 ----
      *
@@ -3285,6 +3263,15 @@ static void bldc_start_tick(void)
      * 转速环从这个转速平滑地慢慢调到目标。 */
     s_speed_rpm_ramp = (float)bldc_erpm() / BLDC_POLE_PAIRS;
     s_speed_integ    = 0.0f;
+
+    /* ⚠️ iq 的输出起点也要设成"当前实际电流"，不能留 0。
+     *
+     *   变化率限制（slew）是"每拍向目标靠 1/25"。如果起点是 0，
+     *   切闭环瞬间输出就会从 0 开始，而实际电流还在 5000mA 左右 —— 
+     *   转速环第一拍就把 iq 砍到 208mA，转子立刻失速。
+     *
+     *   接上当前值，输出才是连续的。 */
+    s_speed_iq_out   = s_foc_iq_filt;
     s_speed_last_erpm = bldc_erpm();
     s_speed_last_ms   = bsp_time_ms();
 
@@ -3312,6 +3299,55 @@ foc_start_state_t bldc_start_state(void)
 /* -------------------------------------------------------------------------- */
 /* 转速环                                                                       */
 /* -------------------------------------------------------------------------- */
+
+/* ---- 转速前馈：分段拟合（2027-01-01 重新标定）----
+ *
+ * ⚠️ 为什么不能用一条直线：
+ *
+ *   实测稳态 iq 需求随转速是 **U 形**，不是直线：
+ *       rpm     iq(实测)
+ *       398      2137
+ *       601      2151
+ *       895      2091
+ *      1202      1970
+ *      1652      1862
+ *      2128      1820
+ *      2723      1694   <- 最低点
+ *      3747      2069
+ *      4414      2019
+ *      4763      2345
+ *      5237      2770
+ *
+ *   低速段高：静摩擦和齿槽转矩占比大（转速越低越明显）
+ *   高速段高：铁损和风阻随转速上升
+ *   中间 2700rpm 附近最省电。
+ *
+ *   原来用一条直线 1800 + 0.5×rpm：
+ *       500rpm  -> 2050（实测要 2137，偏小）
+ *      3000rpm  -> 3300（实测只要 1900，偏大 74%！）
+ *   所以 3000rpm 实际冲到 3870（偏差 +29%，实测过）。
+ *
+ * 现在按两段线性拟合，拐点取实测最低点 2700rpm。 */
+#define SPEED_FF_KNEE_RPM    2700.0f    /* U 形最低点 */
+#define SPEED_FF_KNEE_MA     1694.0f    /* 该转速下的电流需求 */
+
+static float bldc_speed_ff_ma(float rpm)
+{
+    if (rpm < SPEED_FF_KNEE_RPM)
+    {
+        /* 低速段：2137mA @ 400rpm 升到 1694mA @ 2700rpm
+         * 斜率 = (2137-1694)/(2700-400) = 0.165 mA/rpm
+         *
+         * ⚠️ 注意是 "拐点值 + 斜率 × 距离"，不是减 —— 低速端需求更高，
+         *    离拐点越远电流越大。这里写错过一次（写成减），
+         *    结果 601rpm 只给 1324mA（实测要 2151），电流严重不足。 */
+        return SPEED_FF_KNEE_MA + (0.165f * (SPEED_FF_KNEE_RPM - rpm));
+    }
+
+    /* 高速段：1694mA @ 2700 升到 2770mA @ 5237
+     * 斜率 = (2770-1694)/(5237-2700) = 0.425 mA/rpm */
+    return SPEED_FF_KNEE_MA + (0.425f * (rpm - SPEED_FF_KNEE_RPM));
+}
 
 /* 1ms 调用。把目标转速和实测转速的差，经 PI 换成转矩电流目标。 */
 static void bldc_speed_tick(void)
@@ -3573,7 +3609,7 @@ static void bldc_speed_tick(void)
     if (p_term > 4000.0f) { p_term = 4000.0f; }
     if (p_term < -900.0f) { p_term = -900.0f; }
 
-    out = SPEED_FF_OFFSET_MA + (s_speed_rpm_ramp * SPEED_FF_MA_PER_RPM)
+    out = bldc_speed_ff_ma(s_speed_rpm_ramp)
         + p_term + s_speed_integ;
 
     /* ---- 加速期的电流下限（线性收尾，避免突变振荡）----
@@ -3624,9 +3660,37 @@ static void bldc_speed_tick(void)
         out = SPEED_IQ_MIN;     /* 允许小的负电流 —— 主动制动，见 SPEED_IQ_MIN 说明 */
     }
 
+    /* ---- 电流变化率限制（治"加速顿挫"的关键）----
+     *
+     * 实测现象：500rpm 加速时 iq 在 827 ~ 5216mA 之间剧烈跳变（峰峰 4389mA）：
+     *     962ms   0rpm  5142mA     <- 起步电流
+     *   1119ms 475rpm  3686mA     <- 转速到 350（70% 目标）触发降流
+     *   1275ms 557rpm   827mA     <- 转速过冲到 588，P 项 -900 + 积分 -500
+     *                                 把前馈 1450 完全抵消，电流塌到 827
+     *   1432ms 409rpm  3147mA     <- 转速掉下去，又猛拉回来
+     *
+     * 这就是"先冲后顿"的根源：转速环本身没算错，但它的输出变化**太快**，
+     * 快到转子来不及跟上，于是过冲 → 猛刹车 → 掉 → 再拉，反复震荡。
+     *
+     * 加一个变化率限制：每个 2ms 的 PI 周期最多允许变 1/25 的差值，
+     * 即约 50ms 走完到目标（时间常数），电流是"滑"过去的而不是"跳"。
+     *
+     * 为什么是 1/25 而不是更慢：
+     *   再慢（1/50）会让转速环失去响应能力，稳态误差变大。
+     *   再快（1/10）就压不住 4389mA 那么大的跳变。
+     *   1/25 对应 2ms × 25 = 50ms 调整完，比转子的机械时间常数快，
+     *   又比电流跳变慢，正好在中间。 */
+    {
+        const float slew_alpha = 1.0f / 25.0f;
+        float       delta      = out - s_speed_iq_out;
+
+        out = s_speed_iq_out + (delta * slew_alpha);
+    }
+
+    s_speed_iq_out = out;
+
     bldc_foc_set_iq(out);
 }
-
 /* 启动到指定转速：开环拖起来 → 切霍尔闭环 → 转速闭环接管
  *
  * rpm: 目标机械转速（例如 3000）
