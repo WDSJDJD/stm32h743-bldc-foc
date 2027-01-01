@@ -3152,7 +3152,7 @@ bool bldc_foc_start(float iq_ref_ma, float theta_deg, bool theta_fixed)
 
     s_foc_id_ref     = 0.0f;            /* Id = 0：不产生无效电流 */
     s_foc_iq_ref     = 0.0f;            /* 从 0 开始斜坡上去 */
-    s_foc_iq_ref_tgt = iq_ref_ma;   /* 开环：iq 不取负（磁场已由 ω 反向）*/
+    s_foc_iq_ref_tgt = iq_ref_ma * (float)s_dir;   /* 开环也按方向取符号 */
     s_foc_integ_vd   = 0.0f;
     s_foc_integ_vq   = 0.0f;
     s_foc_vd         = 0.0f;
