@@ -885,6 +885,26 @@ static float s_sector_width_deg[7] =
  * 单位：度，范围限 ±30（再大说明标定本身错了，不是残差）。 */
 static float s_angle_off[7];
 
+/* ---- 反转专用角度表（从正转表推导，不需要重新标定）----
+ *
+ * 反转时霍尔 state 递增（1→2→3），转子电角度**递减**。
+ * 正转时 step i 覆盖 [start[i], start[i]+width[i]]，
+ * 反转时就是从 start[i]+width[i] 退回 start[i]。
+ *
+ * 所以：
+ *   rev_start[i] = start[i] + width[i]  （模 360）—— 正转的出口就是反转的入口
+ *   rev_width[i] = width[i]
+ *   插值：theta = rev_start[hs] - advance（递减）
+ *
+ * 连续性验证（用现有标定值）：
+ *   rev_start[1] = 229.8 + 102.7 = 332.5
+ *   走完 102.7° 到达 229.8 = rev_start[2] = 192.9 + 36.9  ✓ 无缝
+ *
+ * 这套表在 bldc_param_apply / collect 里跟着正转表一起维护，
+ * 不占额外 Flash 空间（运行时算出来）。 */
+static float s_sector_start_rev[7];     /* 反转：各扇区入口角（= 正转出口）*/
+static float s_hall_step_rev[7];        /* 反转：各状态代表角（扇区中点）*/
+
 /* 霍尔闭环状态 */
 static volatile bool  s_foc_hall_mode;      /* true = 角度由霍尔给出 */
 
@@ -2031,6 +2051,21 @@ void bldc_update_hall_dir(uint8_t hs)
     s_hall_dir_prev = hs;
 }
 
+/* ---- 按方向取扇区基准角 / 中心角 ----
+ * 正转用正转表，反用反转表（从正转表推导出来的）。
+ * 这样所有 θ 计算点都不用到处写 if (s_dir < 0)。 */
+static float bldc_theta_base(uint8_t hs)
+{
+    if ((hs < 1U) || (hs > 6U)) { return 0.0f; }
+    return (s_dir < 0) ? s_sector_start_rev[hs] : s_sector_start_deg[hs];
+}
+
+static float bldc_theta_mid(uint8_t hs)
+{
+    if ((hs < 1U) || (hs > 6U)) { return 0.0f; }
+    return (s_dir < 0) ? s_hall_step_rev[hs] : s_hall_step_deg[hs];
+}
+
 void bldc_hall_tick_10k(void)
 {
     uint8_t  hall = hal_hall_step();
@@ -2435,6 +2470,20 @@ int32_t bldc_fault_rpm(void)   { return s_fault_rpm; }
 /* 当前的参数镜像（运行期就是这一份，保存时写出去）*/
 static bldc_param_t s_param;
 
+/* 从正转表推导反转表（加载参数后、以及用出厂默认时都要调）*/
+static void bldc_derive_rev_table(void)
+{
+    uint8_t i;
+
+    for (i = 0U; i < 7U; i++)
+    {
+        float entry = foc_wrap_deg(s_sector_start_deg[i] + s_sector_width_deg[i]);
+
+        s_sector_start_rev[i] = entry;
+        s_hall_step_rev[i]    = foc_wrap_deg(entry - (s_sector_width_deg[i] * 0.5f));
+    }
+}
+
 /* 把 s_param 生效到运行变量 */
 static void bldc_param_apply(void)
 {
@@ -2446,6 +2495,17 @@ static void bldc_param_apply(void)
         s_sector_width_deg[i] = s_param.sector_width[i];
         s_hall_step_deg[i]    = s_param.hall_step[i];
         s_angle_off[i]        = s_param.angle_off[i];
+    }
+
+    /* ---- 从正转表推导反转表 ----
+     * 反转时转子角度递减，所以"正转的出口角"就是"反转的入口角"。
+     * 详见 s_sector_start_rev 的说明。 */
+    for (i = 0U; i < 7U; i++)
+    {
+        float entry = foc_wrap_deg(s_sector_start_deg[i] + s_sector_width_deg[i]);
+
+        s_sector_start_rev[i] = entry;
+        s_hall_step_rev[i]    = foc_wrap_deg(entry - (s_sector_width_deg[i] * 0.5f));
     }
 }
 
@@ -2487,6 +2547,15 @@ void bldc_param_init(void)
         s_param.foc_kp    = FOC_KP;
         s_param.foc_ki    = FOC_KI;
     }
+
+    /* ⚠️ 反转表必须在这里推导一次。
+     *
+     *   上面两条分支只负责把正转表放进 s_sector_start_deg 等变量，
+     *   反转表（s_sector_start_rev）是推导出来的 —— 如果只在
+     *   bldc_param_apply 里推，那么"没有 Flash 参数"这条路径就不会推，
+     *   反转表全是 0 → θ 恒为 0 → 反转时转矩方向完全错，转子堵死不动。
+     *   实测就是这样：切闭环后 iq 饱和 -6500，ed 卡住不涨。 */
+    bldc_derive_rev_table();
 }
 
 /* 保存：收集 → 写 Flash。返回 true 表示校验通过 */
@@ -4330,7 +4399,7 @@ static void bldc_foc_update_theta(void)
                 if ((float)el_us > (sector_expected_us * 3.0f))
                 {
                     /* 超时：转子停了 / ω 估错 / 霍尔丢信号 → 不插值 */
-                    theta = s_hall_step_deg[hs] + s_angle_off[hs];
+                    theta = bldc_theta_mid(hs) + s_angle_off[hs];
                 }
                 else
                 {
@@ -4361,10 +4430,20 @@ static void bldc_foc_update_theta(void)
                      *    这里只负责"角度要跟着转子的真实方向走"。
                      *    两者必须配合：只换相不改角度 → 转子反转但角度算反了，
                      *    实测起不来（转速 0）。 */
-                    if (s_hall_dir > 0)
+                    /* ---- 用哪张表由**设定方向**决定 ----
+                     *
+                     * 反转表是从正转表推导的（rev_start = start + width，
+                     * 即"正转的出口就是反转的入口"），所以：
+                     *   正转：theta = start[hs]     + advance  （递增）
+                     *   反转：theta = rev_start[hs] - advance  （递减）
+                     * 两者都是"从入口往里走"，只是方向相反。
+                     *
+                     * ⚠️ 这里必须用 s_dir（设定方向）而不是 s_hall_dir（实测方向）：
+                     *   标定表是按设定方向选的，用实测方向会在方向判定抖动的瞬间
+                     *   选错表，θ 直接错一个扇区宽度。 */
+                    if (s_dir < 0)
                     {
-                        theta = s_sector_start_deg[hs] + s_sector_width_deg[hs]
-                              + s_angle_off[hs] - advance;
+                        theta = s_sector_start_rev[hs] + s_angle_off[hs] - advance;
                     }
                     else
                     {
@@ -4375,14 +4454,14 @@ static void bldc_foc_update_theta(void)
                      * （起始角是扇区边界，误差可达半个扇区宽）。 */
                     if (s_omega_meas < 100.0f)
                     {
-                        theta = s_hall_step_deg[hs] + s_angle_off[hs];
+                        theta = bldc_theta_mid(hs) + s_angle_off[hs];
                     }
                 }
             }
             else
             {
                 /* 阶跃跟随（默认，或还没测到 ω）：用该状态的代表角度 */
-                theta = s_hall_step_deg[hs] + s_angle_off[hs];
+                theta = bldc_theta_mid(hs) + s_angle_off[hs];
             }
 
             while (theta >= 360.0f) { theta -= 360.0f; }
