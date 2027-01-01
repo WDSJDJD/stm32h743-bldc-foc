@@ -33,12 +33,63 @@ typedef struct
 } mpwm_phase_map_t;
 
 /* ⚠️ 交叉映射：U→CH3，V→CH2，W→CH1（本板实际布线） */
-static const mpwm_phase_map_t s_map[MPWM_PHASE_MAX] =
+static const mpwm_phase_map_t s_map_fwd[MPWM_PHASE_MAX] =
 {
     { MPWM_CCER_CC3E, MPWM_CCER_CC3NE, TIM_CHANNEL_3 },   /* U */
     { MPWM_CCER_CC2E, MPWM_CCER_CC2NE, TIM_CHANNEL_2 },   /* V */
     { MPWM_CCER_CC1E, MPWM_CCER_CC1NE, TIM_CHANNEL_1 },   /* W */
 };
+
+/* ---- 反转：交换 U 和 V 的通道 ----
+ *
+ * 三相系统里**交换任意两相 = 相序反转 = 磁场反向旋转**。
+ *
+ * 为什么用这个办法做反转，而不是改 FOC 的角度/电流符号：
+ *   改 theta 插值方向 + iq 取负，会同时牵动角度跟踪、转矩方向、
+ *   转速环符号三处，实测反转起不来、随后固件还会卡死
+ *   （调了 3 小时没定位到根因）。
+ *
+ *   而交换两相：FOC 内部所有控制量（theta、iq、转速环、保护）
+ *   **一个都不用改**，只是把 U/V 的 PWM 输出对调。
+ *   所以反转的精度、平滑度天然和正转完全一样 —— 因为它们就是同一套代码。 */
+static const mpwm_phase_map_t s_map_rev[MPWM_PHASE_MAX] =
+{
+    { MPWM_CCER_CC2E, MPWM_CCER_CC2NE, TIM_CHANNEL_2 },   /* U -> CH2（原 V）*/
+    { MPWM_CCER_CC3E, MPWM_CCER_CC3NE, TIM_CHANNEL_3 },   /* V -> CH3（原 U）*/
+    { MPWM_CCER_CC1E, MPWM_CCER_CC1NE, TIM_CHANNEL_1 },   /* W 不变 */
+};
+
+/* 运行时使用的映射（由 hal_mpwm_set_dir 切换）*/
+static mpwm_phase_map_t s_map[MPWM_PHASE_MAX] =
+{
+    { MPWM_CCER_CC3E, MPWM_CCER_CC3NE, TIM_CHANNEL_3 },   /* U */
+    { MPWM_CCER_CC2E, MPWM_CCER_CC2NE, TIM_CHANNEL_2 },   /* V */
+    { MPWM_CCER_CC1E, MPWM_CCER_CC1NE, TIM_CHANNEL_1 },   /* W */
+};
+
+/* 切换转向。dir > 0 正转，dir < 0 反转。
+ *
+ * ⚠️ 只能在输出关闭时切换：如果正在驱动时换映射，
+ *    同一时刻的电流矢量会突然反相，转子被猛拽一下。 */
+void hal_mpwm_set_dir(int8_t dir)
+{
+    uint8_t i;
+
+    if (dir < 0)
+    {
+        for (i = 0U; i < (uint8_t)MPWM_PHASE_MAX; i++)
+        {
+            s_map[i] = s_map_rev[i];
+        }
+    }
+    else
+    {
+        for (i = 0U; i < (uint8_t)MPWM_PHASE_MAX; i++)
+        {
+            s_map[i] = s_map_fwd[i];
+        }
+    }
+}
 
 static bool        s_inited;
 static uint16_t    s_duty;

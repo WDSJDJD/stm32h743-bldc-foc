@@ -52,6 +52,11 @@ bool hal_mpwm_set_phase(mpwm_phase_t ph, mpwm_mode_t mode, uint16_t duty);
  * 停止电机、故障时都应该先调这个。 */
 void hal_mpwm_all_off(void);
 
+/* ---- 转向：交换两相输出 ----
+ * dir > 0 正转，dir < 0 反转。
+ * ⚠️ 只能在输出关闭时切换（驱动中换映射会让电流矢量突然反相）。 */
+void hal_mpwm_set_dir(int8_t dir);
+
 /* ---- 主输出使能（MOE）----
  * 关掉时六路输出全部无效（PWM 信号被硬件的 off-state 逻辑切断）。
  * MOE=0 是"安全态"，上电默认就是关的。 */

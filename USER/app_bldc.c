@@ -1599,7 +1599,7 @@ void bldc_tick_1ms(void)
 
     /* 按扇区统计 iq（诊断 1 倍频脉动）—— 实现搬到 bldc_diag.c */
     bldc_diag_tbq_sample(s_foc_iq_filt, s_foc_id_filt, hal_hall_step());
-    bsp_bb_mark(2003U, (int32_t)s_state, (int32_t)s_manual_mode, (int32_t)hal_hall_step());
+    bsp_bb_mark(2003U, (int32_t)s_start_state, (int32_t)s_start_ms, (int32_t)s_hall_edges);
 
     /* ---- 手工模式：完全接管输出，不读霍尔 ----
      *
@@ -2816,8 +2816,12 @@ bool bldc_set_dir(int8_t dir)
     }
 
     /* 参数约定：0 = 正转，非 0 = 反转。
-     * 注意和内部变量符号相反 —— s_dir 用 +1/-1 是为了能直接乘到角度增量上。 */
+     *
+     * 实现：交换两相 PWM 输出（hal_pwm.c 里切换相映射）。
+     * FOC 的 theta / iq / 转速环全部不动 —— 反转的控制逻辑和正转完全一样。 */
     s_dir = (dir == 0) ? (int8_t)1 : (int8_t)-1;
+
+    hal_mpwm_set_dir(s_dir);
 
     return true;
 }
@@ -3024,9 +3028,7 @@ bool bldc_foc_start(float iq_ref_ma, float theta_deg, bool theta_fixed)
 
     s_foc_id_ref     = 0.0f;            /* Id = 0：不产生无效电流 */
     s_foc_iq_ref     = 0.0f;            /* 从 0 开始斜坡上去 */
-    /* 开环阶段也要按方向 —— 这里直接写目标，不经过 bldc_foc_set_iq，
-     * 所以要自己乘 s_dir，否则反转时开环转矩方向是正的、拖不起来。 */
-    s_foc_iq_ref_tgt = iq_ref_ma * (float)s_dir;
+    s_foc_iq_ref_tgt = iq_ref_ma;       /* 转向由 hal_pwm 的相交换处理，这里不用管 */
     s_foc_integ_vd   = 0.0f;
     s_foc_integ_vq   = 0.0f;
     s_foc_vd         = 0.0f;
@@ -3058,27 +3060,8 @@ void bldc_foc_set_iq(float iq_ref_ma)
     if (iq_ref_ma < -FOC_IQ_MAX_MA) { iq_ref_ma = -FOC_IQ_MAX_MA; }
     if (iq_ref_ma >  FOC_IQ_MAX_MA) { iq_ref_ma =  FOC_IQ_MAX_MA; }
 
-    /* ---- 转向：iq 取反 ----
-     *
-     * ⚠️ 这是反转的**关键一步**，只改角度插值方向是不够的。
-     *
-     *   FOC 的转矩来自"电流矢量超前转子磁场 90°"：
-     *     iq > 0 → 定子磁场超前转子 → 正方向转矩
-     *     iq < 0 → 定子磁场滞后转子 → 反方向转矩
-     *
-     *   如果只把角度插值改成反向、iq 保持正号，结果是：
-     *     角度跟着转子走（虽然方向算错了），iq 仍是正的
-     *     → 转矩仍是正方向 → 电机还是正转（实测确实如此）
-     *     而且角度因为按"反向"算，与真实位置错开
-     *     → id 冲到 -20817mA，iq 要 4000+ 才能维持 240rpm。
-     *
-     * 所以：反转时让 iq 取负。这样角度仍然正常跟踪转子位置
-     * （只是插值方向按 s_dir 走），转矩方向则由 iq 的符号决定。
-     *
-     * 转速环不用改：它输出的 out 是"该往转子运动方向推的力"，
-     * 乘上 s_dir 之后就变成实际 dq 坐标系里的 iq 符号了。 */
-    iq_ref_ma *= (float)s_dir;
-
+    /* 转向在这里不处理 —— 由 hal_pwm.c 交换两相输出实现（见 hal_mpwm_set_dir）。
+     * 这样角度、iq、转速环全部保持和正转完全一样的逻辑。 */
     s_foc_iq_ref_tgt = iq_ref_ma;
 }
 
@@ -4266,19 +4249,19 @@ static void bldc_foc_update_theta(void)
                      *
                      * ---- 转向决定插值方向 ----
                      *
-                     * 霍尔状态和转子角度的对应是**固定的**（转子在 100° 时
-                     * 无论是正转还是反转，霍尔读数都一样），所以三张标定表
-                     * 不需要区分方向 —— 只要改插值往哪边走。
+                     * 霍尔状态和转子角度的对应是固定的（转子在某个位置时，
+                     * 无论正转反转霍尔读数都一样），所以标定表不用区分方向。
                      *
-                     * 正转：角度从扇区起始角往后推
-                     *   start[hs] → start[hs] + width[hs]
-                     *   （width[6]=38.9, start[6]=332.5 → 371.4° = 11.4° = start[5]）
+                     * 正转：转子角度递增 → 从扇区起始角往后推
+                     *    start[hs] → start[hs] + width[hs]
                      *
-                     * 反转：角度从扇区末端往前退
-                     *   start[hs] + width[hs] → start[hs]
-                     *   （advance=0 时是 371.4°=11.4°，走满后回到 332.5°）
+                     * 反转：转子角度递减 → 从扇区末端往前退
+                     *    start[hs] + width[hs] → start[hs]
                      *
-                     * 两者用的是同一张表、同一个 advance，只是方向相反。 */
+                     * ⚠️ 注意：转向的**转矩方向**由 hal_pwm 的相交换实现，
+                     *    这里只负责"角度要跟着转子的真实方向走"。
+                     *    两者必须配合：只换相不改角度 → 转子反转但角度算反了，
+                     *    实测起不来（转速 0）。 */
                     if (s_dir < 0)
                     {
                         theta = s_sector_start_deg[hs] + s_sector_width_deg[hs]
@@ -4339,7 +4322,7 @@ static void bldc_foc_update_theta(void)
         }
 
         /* 开环推进：按方向决定角度增减 */
-        s_foc_theta += ((float)s_dir * s_foc_omega * FOC_DT);
+        s_foc_theta += s_foc_omega * FOC_DT;
 
         while (s_foc_theta >= 360.0f) { s_foc_theta -= 360.0f; }
         while (s_foc_theta < 0.0f)    { s_foc_theta += 360.0f; }
@@ -4387,6 +4370,26 @@ static void bldc_foc_step(void)
     /* IA 通道（PC0）有硬件漏电缺陷，实测比真实值小一个数量级，
      * 所以用基尔霍夫定律推算：星形接法下 ia + ib + ic = 0。 */
     ia = -(ib + ic);
+
+    /* ---- 反转：交换 ia 和 ib ----
+     *
+     * ⚠️ 这一步必须和 hal_pwm 的相交换**成对出现**。
+     *
+     *   只换 PWM 输出、不换采样的话：FOC 以为在驱动 U 相，
+     *   实际电流从 V 相出去 —— 电流环拿到的 ia/ib 和它输出的
+     *   不是同一组相，Clarke/Park 全算错。
+     *   实测那样反转完全起不来（转速 0）。
+     *
+     *   两者都换 = 等效于**把电机的两根相线对调**（物理换线）。
+     *   物理换线之后电机就是反转的，而控制代码一行都不用改 ——
+     *   所以 theta、iq、转速环全部保持原样，
+     *   反转的精度和平滑度天然等于正转。 */
+    if (s_dir < 0)
+    {
+        float tmp = ia;
+        ia = ib;
+        ib = tmp;
+    }
 
     /* ---- 1.5 快速过流保护（25kHz 级）----
      *
