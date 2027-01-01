@@ -652,6 +652,7 @@ static float s_speed_integ;             /* 转速环积分（单位 mA）*/
 static uint32_t s_speed_integ_ms;       /* 上次积分时刻（算真实 dt 用）*/
 static float    s_speed_iq_out;          /* 上一拍的 iq 输出（变化率限制用）*/
 static uint16_t s_handover_ms;           /* 交接缓冲剩余毫秒（>0 时冻结 PI）*/
+static uint16_t s_start_fail_ms;         /* 启动失败计时（切闭环后天数还没转起来）*/
 static volatile float s_speed_rpm_now;  /* 实测机械转速（给上位机看）*/
 
 /* ---- 启动自恢复 ----
@@ -686,6 +687,7 @@ static uint32_t s_speed_last_ms;
 
 static volatile bool  s_foc_on;             /* 电流环是否在跑 */
 static volatile float s_foc_theta;          /* 电流环使用的电角度（度） */
+static int8_t         s_dir = 1;            /* 转向：+1 正转，-1 反转 */
 static volatile float s_foc_omega;          /* 当前角速度（度/秒，实际值） */
 static volatile float s_foc_omega_tgt;      /* 目标角速度（度/秒） */
 static bool           s_foc_theta_fixed;    /* true = 角度固定不转（标定用） */
@@ -1045,6 +1047,25 @@ static uint16_t s_ocp_cnt;           /* 过流连续计数（ms）*/
 #define FLT_UVLO        5
 #define FLT_OPENLOOP    6
 #define FLT_OCP_FAST    7
+#define FLT_START_TIMEOUT 8   /* 启动超时：切闭环 2.5 秒还没转起来 */
+
+/* ---- 黑匣子标记（卡死后 !BB 读出来定位）---- */
+#define BB_TICK_START     1001U
+#define BB_TICK_PROT      1002U
+#define BB_TICK_STARTTICK 1003U
+#define BB_TICK_SPEED     1004U
+#define BB_SPEED_ENTRY    1100U
+#define BB_SPEED_FF       1101U
+#define BB_SPEED_PI       1102U
+#define BB_SPEED_SLEW     1103U
+#define BB_START_OPEN     1200U
+#define BB_START_DONE     1201U
+#define BB_FOC_ENTRY      1300U
+#define BB_FOC_ADC        1301U
+#define BB_FOC_ANGLE      1302U
+#define BB_FOC_PARK       1303U
+#define BB_FOC_PI         1304U
+#define BB_FOC_SVPWM      1305U   /* 启动超时：切闭环 2.5 秒还没转起来 */
 
 volatile int32_t s_fault_code;
 volatile int32_t s_fault_ipeak;
@@ -1494,6 +1515,8 @@ void bldc_tick_1ms(void)
 {
     uint8_t hall_step;
 
+    bsp_bb_mark(BB_TICK_START, (int32_t)s_state, (int32_t)s_start_state, 0);
+
     /* ---- 保护检查最先执行 ----
      *
      * 必须放在 manual_mode / switch 之前：那些分支里有大量 return，
@@ -1513,19 +1536,70 @@ void bldc_tick_1ms(void)
     }
 
     /* 一键启动的状态机（开环拖 → 切霍尔闭环） */
+    bsp_bb_mark(BB_TICK_PROT, (int32_t)s_state, (int32_t)s_hall_edges, 0);
     bldc_start_tick();
+    bsp_bb_mark(BB_TICK_STARTTICK, (int32_t)s_start_state, 0, 0);
 
     /* 转速环（外环）。只在转速模式且电流环运行时才真的动。 */
     bldc_speed_tick();
+    bsp_bb_mark(BB_TICK_SPEED, (int32_t)s_speed_rpm_now, 0, 0);
+
+    /* ---- 启动超时保护 ----
+     *
+     * 现象（2027-01-01 调试反转时遇到）：
+     *   !START 返回 OK，但转速一直是 0，之后串口不再响应，
+     *   最后靠看门狗复位。整个过程电机没有输出（或者输出着却不动）。
+     *
+     * 这种"启动没成功但状态还挂在 FOC"是最危险的情况 ——
+     * 电流环一直在跑、占空比一直在更新，而使用者以为电机没动。
+     *
+     * 所以：切闭环之后如果 2.5 秒还转不起来（<50rpm），主动停机。
+     * 为什么不等到保护跳闸：堵转保护要求 iq>15A 且霍尔 250ms 不动，
+     * 而这里电流可能很小（比如反转时转矩方向不对），保护不会触发。
+     *
+     * 50rpm 这个门限：正常启动 1 秒内就超过 500rpm，2.5 秒还低于 50
+     * 只能是真起不来。 */
+    if ((s_start_state == FOC_START_DONE) && s_speed_mode && s_foc_on)
+    {
+        if (s_speed_rpm_now < 50.0f)
+        {
+            if (s_start_fail_ms < 10000U)
+            {
+                ++s_start_fail_ms;
+            }
+
+            if (s_start_fail_ms >= 2500U)
+            {
+                s_start_fail_ms = 0U;
+                bldc_stop();            /* 关输出、回 IDLE */
+
+                /* 记一个故障码，方便事后用 !FDIAG 看出"是启动超时" */
+                s_fault_code  = FLT_START_TIMEOUT;
+                s_fault_ipeak = (int32_t)s_foc_iq_filt;
+                s_fault_rpm   = 0;
+            }
+        }
+        else
+        {
+            s_start_fail_ms = 0U;
+        }
+    }
+    else
+    {
+        s_start_fail_ms = 0U;
+    }
 
     /* 一键自动标定的状态机 */
     bldc_autocal_tick();
 
     /* 故障自动恢复 */
+    bsp_bb_mark(2001U, (int32_t)s_state, (int32_t)s_fault_code, 0);
     bldc_areset_tick();
+    bsp_bb_mark(2002U, (int32_t)s_state, 0, 0);
 
     /* 按扇区统计 iq（诊断 1 倍频脉动）—— 实现搬到 bldc_diag.c */
     bldc_diag_tbq_sample(s_foc_iq_filt, s_foc_id_filt, hal_hall_step());
+    bsp_bb_mark(2003U, 0, 0, 0);
 
     /* ---- 手工模式：完全接管输出，不读霍尔 ----
      *
@@ -2726,6 +2800,32 @@ void bldc_areset_tick(void)
     (void)bldc_start_foc(SPEED_IQ_STARTUP);
 }
 
+/* ---- 转向控制 ----
+ *
+ * dir > 0 正转，dir < 0 反转。
+ *
+ * ⚠️ 只能在电机停转时改：运行中改会让角度插值方向突然反转，
+ *    转子会被"拽"一下（实测那种冲击电流能到 20A）。
+ *    需要换向时先 !DIS 再 !DIR 再 !START。 */
+bool bldc_set_dir(int8_t dir)
+{
+    if (s_state != BLDC_STATE_IDLE)
+    {
+        return false;
+    }
+
+    /* 参数约定：0 = 正转，非 0 = 反转。
+     * 注意和内部变量符号相反 —— s_dir 用 +1/-1 是为了能直接乘到角度增量上。 */
+    s_dir = (dir == 0) ? (int8_t)1 : (int8_t)-1;
+
+    return true;
+}
+
+int8_t bldc_get_dir(void)
+{
+    return s_dir;
+}
+
 int32_t bldc_erpm(void)
 {
     /* 电机没在驱动时，直接报 0。
@@ -2923,7 +3023,9 @@ bool bldc_foc_start(float iq_ref_ma, float theta_deg, bool theta_fixed)
 
     s_foc_id_ref     = 0.0f;            /* Id = 0：不产生无效电流 */
     s_foc_iq_ref     = 0.0f;            /* 从 0 开始斜坡上去 */
-    s_foc_iq_ref_tgt = iq_ref_ma;       /* 目标（bldc_align_id 会把它改成 0）*/
+    /* 开环阶段也要按方向 —— 这里直接写目标，不经过 bldc_foc_set_iq，
+     * 所以要自己乘 s_dir，否则反转时开环转矩方向是正的、拖不起来。 */
+    s_foc_iq_ref_tgt = iq_ref_ma * (float)s_dir;
     s_foc_integ_vd   = 0.0f;
     s_foc_integ_vq   = 0.0f;
     s_foc_vd         = 0.0f;
@@ -2954,6 +3056,27 @@ void bldc_foc_set_iq(float iq_ref_ma)
 {
     if (iq_ref_ma < -FOC_IQ_MAX_MA) { iq_ref_ma = -FOC_IQ_MAX_MA; }
     if (iq_ref_ma >  FOC_IQ_MAX_MA) { iq_ref_ma =  FOC_IQ_MAX_MA; }
+
+    /* ---- 转向：iq 取反 ----
+     *
+     * ⚠️ 这是反转的**关键一步**，只改角度插值方向是不够的。
+     *
+     *   FOC 的转矩来自"电流矢量超前转子磁场 90°"：
+     *     iq > 0 → 定子磁场超前转子 → 正方向转矩
+     *     iq < 0 → 定子磁场滞后转子 → 反方向转矩
+     *
+     *   如果只把角度插值改成反向、iq 保持正号，结果是：
+     *     角度跟着转子走（虽然方向算错了），iq 仍是正的
+     *     → 转矩仍是正方向 → 电机还是正转（实测确实如此）
+     *     而且角度因为按"反向"算，与真实位置错开
+     *     → id 冲到 -20817mA，iq 要 4000+ 才能维持 240rpm。
+     *
+     * 所以：反转时让 iq 取负。这样角度仍然正常跟踪转子位置
+     * （只是插值方向按 s_dir 走），转矩方向则由 iq 的符号决定。
+     *
+     * 转速环不用改：它输出的 out 是"该往转子运动方向推的力"，
+     * 乘上 s_dir 之后就变成实际 dq 坐标系里的 iq 符号了。 */
+    iq_ref_ma *= (float)s_dir;
 
     s_foc_iq_ref_tgt = iq_ref_ma;
 }
@@ -3436,6 +3559,8 @@ static void bldc_speed_tick(void)
         --s_handover_ms;
     }
 
+    bsp_bb_mark(BB_SPEED_ENTRY, 0, 0, 0);
+
     erpm = bldc_erpm();
 
     /* ---- PI 按**固定时间节拍**执行，与 erpm 的更新频率解耦 ----
@@ -3659,6 +3784,8 @@ static void bldc_speed_tick(void)
      *   而不是一脚刹车再重新起步。 */
     if (p_term > 4000.0f) { p_term = 4000.0f; }
     if (p_term < -900.0f) { p_term = -900.0f; }
+
+    bsp_bb_mark(BB_SPEED_FF, (int32_t)s_speed_rpm_ramp, (int32_t)p_term, (int32_t)s_speed_integ);
 
     out = bldc_speed_ff_ma(s_speed_rpm_ramp)
         + p_term + s_speed_integ;
@@ -4134,8 +4261,32 @@ static void bldc_foc_update_theta(void)
                     if (advance > max_adv) { advance = max_adv; }
                     if (advance < 0.0f)    { advance = 0.0f; }
 
-                    /* 逐扇区微调在这里生效（闭环自校正的补偿量） */
-                    theta = s_sector_start_deg[hs] + s_angle_off[hs] + advance;
+                    /* 逐扇区微调在这里生效（闭环自校正的补偿量）
+                     *
+                     * ---- 转向决定插值方向 ----
+                     *
+                     * 霍尔状态和转子角度的对应是**固定的**（转子在 100° 时
+                     * 无论是正转还是反转，霍尔读数都一样），所以三张标定表
+                     * 不需要区分方向 —— 只要改插值往哪边走。
+                     *
+                     * 正转：角度从扇区起始角往后推
+                     *   start[hs] → start[hs] + width[hs]
+                     *   （width[6]=38.9, start[6]=332.5 → 371.4° = 11.4° = start[5]）
+                     *
+                     * 反转：角度从扇区末端往前退
+                     *   start[hs] + width[hs] → start[hs]
+                     *   （advance=0 时是 371.4°=11.4°，走满后回到 332.5°）
+                     *
+                     * 两者用的是同一张表、同一个 advance，只是方向相反。 */
+                    if (s_dir < 0)
+                    {
+                        theta = s_sector_start_deg[hs] + s_sector_width_deg[hs]
+                              + s_angle_off[hs] - advance;
+                    }
+                    else
+                    {
+                        theta = s_sector_start_deg[hs] + s_angle_off[hs] + advance;
+                    }
 
                     /* 极低速时 ω 太小，插值几乎不推进，此时用扇区中心更准
                      * （起始角是扇区边界，误差可达半个扇区宽）。 */
@@ -4186,7 +4337,8 @@ static void bldc_foc_update_theta(void)
             }
         }
 
-        s_foc_theta += s_foc_omega * FOC_DT;
+        /* 开环推进：按方向决定角度增减 */
+        s_foc_theta += ((float)s_dir * s_foc_omega * FOC_DT);
 
         while (s_foc_theta >= 360.0f) { s_foc_theta -= 360.0f; }
         while (s_foc_theta < 0.0f)    { s_foc_theta += 360.0f; }

@@ -773,6 +773,31 @@ static void comm_handle_line(const char *cmd)
         return;
     }
 
+    /* ---- !DIR,<0|1>：设置转向（0=正转，1=反转）---- */
+    if (strncmp(cmd, "DIR,", 4) == 0)
+    {
+        long d = atol(&cmd[4]);
+
+        if (bldc_set_dir((int8_t)d))
+        {
+            (void)snprintf(s_tx, sizeof(s_tx), "#OK,DIR,%d\r\n", (bldc_get_dir() < 0) ? 1 : 0);
+            comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        }
+        else
+        {
+            comm_print("#ERR,DIR_NEED_IDLE\r\n");
+        }
+        return;
+    }
+
+    /* ---- !DIRQ：查当前转向 ---- */
+    if (strcmp(cmd, "DIRQ") == 0)
+    {
+        (void)snprintf(s_tx, sizeof(s_tx), "#OK,DIRQ,dir=%d\r\n", (bldc_get_dir() < 0) ? 1 : 0);
+        comm_tx(s_tx, (uint16_t)strlen(s_tx));
+        return;
+    }
+
     /* ---- !FI：电流环内部状态（瞬时值）---- */
     if (strcmp(cmd, "FI") == 0)
     {

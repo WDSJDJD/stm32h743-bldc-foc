@@ -46,7 +46,14 @@ void MX_TIM1_Init(void)
   htim1.Instance = TIM1;
   htim1.Init.Prescaler = 0;
   htim1.Init.CounterMode = TIM_COUNTERMODE_CENTERALIGNED1;
-  htim1.Init.Period = 12000;
+  /* ⚠️ 4800 而不是 CubeMX 默认的 12000。
+   *
+   * 中心对齐：f_pwm = TIM1CLK / (2 × ARR) = 240MHz / 9600 = 25kHz
+   * （CubeMX 的 12000 对应 10kHz —— 人耳完全听得到，电流纹波也大一倍）
+   *
+   * 运行时 hal_mpwm_init() 里还会再设一次（万一这里被改回 12000 也能纠正），
+   * 两处保持一致只是不让读代码的人困惑。 */
+  htim1.Init.Period = 4800;
   htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim1.Init.RepetitionCounter = 0;
   htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;

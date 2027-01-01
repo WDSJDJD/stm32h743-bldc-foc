@@ -70,6 +70,13 @@ void bldc_hall_tick_10k(void);
  * 返回 0 表示还没测到有效边沿（比如静止）。 */
 int32_t bldc_erpm(void);
 
+/* ---- 转向 ----
+ * dir > 0 正转，dir < 0 反转。
+ * 返回 false 表示电机正在运行 —— 必须先停机再换向，
+ * 运行中改方向会让角度插值突然反向，转子被"拽"一下。 */
+bool     bldc_set_dir(int8_t dir);
+int8_t   bldc_get_dir(void);
+
 /* ---- 霍尔边沿计数（诊断：判断转子是否真的在转）---- */
 uint32_t bldc_hall_edges(void);
 

@@ -42,4 +42,16 @@ void bsp_set_tick_callback(bsp_tick_cb_t cb);
  * 它会推进毫秒计数并调用上面注册的回调。 */
 void bsp_on_tim6_tick(void);
 
+/* ---- 独立看门狗 ----
+ * 超时后硬件复位。复位会关闭 PWM，电机自由滑行（不是主动刹车）。 */
+void bsp_iwdg_init(uint32_t timeout_ms);
+void bsp_iwdg_feed(void);
+
+/* ---- 黑匣子：记录"最后执行到哪"，复位后可用 !BB 读 ----
+ * tag 的含义由调用方定义（见 app_bldc.c 里的 BB_* 宏）。 */
+void bsp_bb_mark(uint32_t tag, int32_t d0, int32_t d1, int32_t d2);
+bool bsp_bb_read(uint32_t *seq, uint32_t *tag, uint32_t *ms,
+                 int32_t *d0, int32_t *d1, int32_t *d2);
+void bsp_bb_clear(void);
+
 #endif /* __BSP_BOARD_H */

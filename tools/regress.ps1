@@ -38,6 +38,7 @@ param(
     [string] $Port        = "COM6",
     [int]    $Baud        = 115200,
     [string] $Save        = "",
+    [int]    $Dir         = 0,        # 0=正转 1=反转
     [switch] $Quick
 )
 
@@ -100,6 +101,8 @@ function Get-Int {
 Write-Host ""
 Write-Host "=== 电机回归测试 ===" -ForegroundColor Cyan
 Write-Host ("  档位: " + ($Speeds -join ", ") + " rpm")
+$dirText = if ($Dir -eq 0) { "正转" } else { "反转" }
+Write-Host ("  方向: " + $dirText)
 Write-Host ("  判定: 偏差<=±{0}%  波动<={1}%  必须达到目标92%" -f $TolPct, $RipplePct)
 Write-Host ""
 
@@ -117,9 +120,14 @@ $failed  = 0
 
 foreach ($tgt in $Speeds) {
 
-    # --- 停机、清状态 ---
+    # --- 停机、设方向、清状态 ---
+    # ⚠️ DIS 后必须等足够久。电机有惯性，刚停就 START 会和开环拖动方向冲突，
+    #    表现为"转子抖一下就不动了"（实测 500rpm 以上全失败）。
     $null = Send-Cmd "DIS" 700
-    Start-Sleep -Milliseconds 1200
+    Start-Sleep -Milliseconds 2500
+    if ($Dir -ne 0) { $null = Send-Cmd ("DIR," + $Dir) 300 }
+
+    Start-Sleep -Milliseconds 400
 
     # --- 启动并计时到达 ---
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -204,6 +212,7 @@ foreach ($tgt in $Speeds) {
 
 # --- 收尾 ---
 $null = Send-Cmd "DIS" 500
+$null = Send-Cmd "DIR,0" 200      # 恢复正转，避免影响下一次测试
 if ($script:sp -and $script:sp.IsOpen) { $script:sp.Close() }
 
 # ---------------------------------------------------------------- 汇总
